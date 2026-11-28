@@ -8,7 +8,7 @@ It is intended to feel like **Caddy for LLM APIs**: one process, one configurati
 
 ## What it does
 
-- Exposes `POST /v1/chat/completions` and `GET /v1/models`
+- Exposes `POST /v1/chat/completions`, `GET /v1/models`, and `GET /v1/budget`
 - Works with clients that can target an OpenAI-compatible base URL
 - Supports streaming and non-streaming responses
 - Supports OpenAI, Anthropic, Gemini, and generic OpenAI-compatible providers
@@ -17,9 +17,12 @@ It is intended to feel like **Caddy for LLM APIs**: one process, one configurati
 - Retries and falls back only before a response has started
 - Emits structured logs without prompts or completions
 - Exposes health, readiness, and dependency-free Prometheus metrics
+- Prices each answer from the usage the provider reported, and asks every stream for its usage so none goes uncounted
+- Charges each answer to its caller, including callers named by a trusted front such as a proxy, and refuses a caller whose budget is spent before anything goes upstream
+- Serves an optional admin API, behind its own key, for reading each caller's spend and setting its budget
 - Runs from TypeScript with Bun or compiles into a standalone executable
 
-TinyRouter has no accounts, database, Redis, semantic router, or background control plane. The gateway serves no dashboard either — the optional status page in [`ui/`](ui/README.md) is a static file that reads the same public endpoints anyone else could, compiled into nothing and imported by nothing.
+TinyRouter has no user accounts, database, Redis, semantic router, or background control plane. The gateway serves no dashboard either — the optional status page in [`ui/`](ui/README.md) is a static file that reads the same public endpoints anyone else could, compiled into nothing and imported by nothing.
 
 ## When to use TinyRouter
 
@@ -27,7 +30,7 @@ TinyRouter occupies a deliberate niche: deterministic model fallback behind one 
 
 Use it when:
 
-- **You want to audit the thing that holds your keys.** A gateway sits between your provider credentials and every prompt you send. TinyRouter is roughly 3,000 lines of TypeScript, not counting comments and blank lines (plus about 4,500 of tests), with two runtime dependencies, `yaml` and `zod` — one person can read all of it in an evening.
+- **You want to audit the thing that holds your keys.** A gateway sits between your provider credentials and every prompt you send. TinyRouter is roughly 3,600 lines of TypeScript, not counting comments and blank lines (plus about 5,300 of tests), with two runtime dependencies, `yaml` and `zod` — one person can read all of it in an evening.
 - **You refuse to run infrastructure for a proxy.** One process, one YAML file. No database, no Redis, no admin UI. Prometheus metrics are built in, and the compiled binary runs with nothing else installed.
 - **You run local models with cloud fallback.** Serve your own model first and fail over to a hosted one only when it is down or overloaded:
 
@@ -153,9 +156,9 @@ Full reference lives in [`docs/`](docs/), versioned alongside the code, so a clo
 
 | Page | What is in it |
 | --- | --- |
-| [Configuration](docs/configuration.md) | Every key, plus circuit breaking, request filters, and finding model IDs |
+| [Configuration](docs/configuration.md) | Every key, plus trusted fronts, prices and cost, circuit breaking, request filters, and finding model IDs |
 | [Routing contract](docs/routing.md) | What TinyRouter does per request, and what each provider adapter translates |
-| [Operations](docs/operations.md) | Endpoints, metrics, the status page, shutdown, TLS |
+| [Operations](docs/operations.md) | Endpoints, metrics, usage and cost, the admin API and budgets, the status page, shutdown, TLS |
 | [Development](docs/development.md) | Build, test, smoke against live providers, releasing |
 | [Changelog](CHANGELOG.md) | What changed in each release, and which changes broke something |
 
