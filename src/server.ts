@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { identifier, keySecret, type TinyRouterConfig } from "./config.ts";
 import { clientClosedRequest, errorResponse, GatewayError, unknownErrorResponse } from "./errors.ts";
-import { Ledger } from "./ledger.ts";
+import { type CallerSpend, Ledger } from "./ledger.ts";
 import type { Logger } from "./logger.ts";
 import { jsonLogger } from "./logger.ts";
 import { Metrics } from "./metrics.ts";
@@ -246,6 +246,40 @@ async function readBody(request: Request, maxBytes: number, idleMs: number): Pro
   }
 }
 
+function notFound(): GatewayError {
+  return new GatewayError({
+    message: "Endpoint not found.",
+    status: 404,
+    type: "invalid_request_error",
+    code: "not_found",
+  });
+}
+
+const CALLER_PATH = /^\/admin\/callers\/([^/]+)$/;
+const MAX_ADMIN_BODY_BYTES = 4096;
+
+function validCallerName(name: string): boolean {
+  return name.length <= MAX_CALLER_LENGTH && identifier.test(name);
+}
+
+// A budget is whole micro-dollars, or null for none. Zero and below are
+// allowed: they are how a caller is stopped without being forgotten.
+function budgetFrom(body: unknown): number | null {
+  const value =
+    body !== null && typeof body === "object"
+      ? (body as Record<string, unknown>).budget_left_microdollars
+      : undefined;
+  if (value === null) return null;
+  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+  throw new GatewayError({
+    message: "budget_left_microdollars must be a whole number of micro-dollars, or null for no budget.",
+    status: 400,
+    type: "invalid_request_error",
+    code: "invalid_budget",
+    param: "budget_left_microdollars",
+  });
+}
+
 export interface Gateway {
   fetch(request: Request): Promise<Response>;
   ledger: Ledger;
@@ -262,6 +296,80 @@ export function createGateway(
   const logger = options.logger ?? jsonLogger;
   const keys = keyTable(config.server);
   const router = new Router(config, createAdapters(config), metrics, options.fetch ?? fetch);
+
+  const adminDigest = config.server.admin_key === undefined ? undefined : digest(config.server.admin_key);
+
+  // Callers' spend and budgets. Never shared with a browser, never reachable
+  // with an API key, and not served at all without admin_key - an endpoint
+  // that sets budgets should not exist by default.
+  async function admin(request: Request, url: URL, id: string): Promise<Response> {
+    if (adminDigest === undefined) return errorResponse(notFound(), id);
+    const header = request.headers.get("authorization");
+    if (
+      header === null ||
+      !/^bearer /i.test(header) ||
+      !timingSafeEqual(digest(header.slice(7)), adminDigest)
+    ) {
+      logger.log({
+        level: "warn",
+        event: "request_rejected",
+        request_id: id,
+        path: url.pathname,
+        error_type: "invalid_admin_key",
+      });
+      return errorResponse(
+        new GatewayError({
+          message: "Invalid or missing admin key.",
+          status: 401,
+          type: "authentication_error",
+          code: "invalid_admin_key",
+        }),
+        id,
+      );
+    }
+    const headers = { "cache-control": "no-store", "x-request-id": id };
+    if (url.pathname === "/admin/callers" && request.method === "GET") {
+      return Response.json(
+        { boot_id: ledger.bootId, since: ledger.since, callers: ledger.list() },
+        { headers },
+      );
+    }
+    const name = CALLER_PATH.exec(url.pathname)?.[1];
+    if (name === undefined || (request.method !== "PUT" && request.method !== "DELETE")) {
+      return errorResponse(notFound(), id);
+    }
+    if (!validCallerName(name)) {
+      return errorResponse(
+        new GatewayError({
+          message: `A caller name is 1-${MAX_CALLER_LENGTH} letters, digits, '_', '.' or '-', starting with a letter or digit.`,
+          status: 400,
+          type: "invalid_request_error",
+          code: "invalid_caller",
+        }),
+        id,
+      );
+    }
+    try {
+      if (request.method === "DELETE") {
+        ledger.forget(name);
+        logger.log({ level: "info", event: "caller_forgotten", request_id: id, caller: name });
+        return new Response(null, { status: 204, headers });
+      }
+      const budget = budgetFrom(await readBody(request, MAX_ADMIN_BODY_BYTES, config.server.body_timeout_ms));
+      const updated: CallerSpend = ledger.setBudget(name, budget);
+      logger.log({
+        level: "info",
+        event: "budget_set",
+        request_id: id,
+        caller: name,
+        budget_left_microdollars: budget,
+      });
+      return Response.json({ boot_id: ledger.bootId, since: ledger.since, caller: updated }, { headers });
+    } catch (error) {
+      if (error instanceof GatewayError) return errorResponse(error, id);
+      return unknownErrorResponse(id);
+    }
+  }
 
   async function handle(request: Request): Promise<Response> {
     const id = requestId(request);
@@ -350,6 +458,8 @@ export function createGateway(
     if (url.pathname === "/") {
       return withCors(Response.json({ name: "TinyRouter", version: VERSION, status: "ok" }), cors);
     }
+
+    if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return admin(request, url, id);
 
     const authorized = url.pathname.startsWith("/v1/") ? authorize(request, keys) : undefined;
     if (url.pathname.startsWith("/v1/") && authorized === undefined) {
@@ -441,7 +551,22 @@ export function createGateway(
     let metricProvider = "none";
     let metricModel = "unknown";
     let metricStatus = "500";
+    // The caller a front named, or else the key's own name. A gateway with
+    // one key or none has nobody to charge, only metrics to count in.
+    const account = caller?.caller ?? caller?.client;
     try {
+      // Refused before the body is even read, let alone sent upstream. A call
+      // already running is not stopped by this; what it costs is still owed.
+      if (account !== undefined && !ledger.allows(account, config.server.require_budget)) {
+        throw new GatewayError({
+          message: ledger.hasBudget(account)
+            ? "This caller's budget is exhausted."
+            : "This caller has no budget set, and this gateway requires one.",
+          status: 402,
+          type: "insufficient_quota",
+          code: "budget_exhausted",
+        });
+      }
       const raw = await readBody(request, config.server.max_body_bytes, config.server.body_timeout_ms);
       const parsed = chatRequestSchema.safeParse(raw);
       if (!parsed.success) {
@@ -456,24 +581,26 @@ export function createGateway(
       }
       const input = parsed.data;
       metricModel = input.model;
-      // The caller a front named, or else the key's own name. A gateway with
-      // one key or none has nobody to charge, only metrics to count in.
-      const account = caller?.caller ?? caller?.client;
-      const result = await router.route(input, request.signal, (charge) => {
-        if (account !== undefined && charge.cost !== undefined) ledger.charge(account, charge.cost);
-        // Whoever bills from the ledger needs to know what it could not
-        // charge, and for whom; the metric alone cannot say who.
-        if (charge.usage === undefined) {
-          logger.log({
-            level: "warn",
-            event: "usage_missing",
-            request_id: id,
-            provider: charge.target.providerId,
-            model: charge.target.model,
-            ...callerFields(caller),
-          });
-        }
-      });
+      const result = await router.route(
+        input,
+        request.signal,
+        (charge) => {
+          if (account !== undefined && charge.cost !== undefined) ledger.charge(account, charge.cost);
+          // Whoever bills from the ledger needs to know what it could not
+          // charge, and for whom; the metric alone cannot say who.
+          if (charge.usage === undefined) {
+            logger.log({
+              level: "warn",
+              event: "usage_missing",
+              request_id: id,
+              provider: charge.target.providerId,
+              model: charge.target.model,
+              ...callerFields(caller),
+            });
+          }
+        },
+        { requirePrice: account !== undefined && ledger.hasBudget(account) },
+      );
       metricProvider = result.target.providerId;
       metricModel = result.target.model;
       metricStatus = String(result.response.status);

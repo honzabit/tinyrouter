@@ -79,7 +79,9 @@ server:
 
 The named caller is logged as `caller`, beside the key's own name as `client`, which it joins rather than replaces. A caller name is 1–128 letters, digits, `_`, `.` or `-`, starting with a letter or digit, and may not be the name of a configured key, so a front cannot have its traffic attributed to another key. Anything else is refused with `400 invalid_caller`. The header from any other key, or from a gateway with a single `api_key` or none, is refused with `400 caller_not_allowed` rather than ignored, since a client sending it expects to be counted as someone. A request from the front without the header is the front's own. TinyRouter trusts the name as given: whoever holds the front's key can name any caller, so give that key only to the proxy, and make sure the proxy sets the header itself rather than passing along one from its users.
 
-This is authentication, not accounts. There are no per-caller budgets, quotas, or routes, and revoking one means editing the file and restarting. If you need spend limits or keys you can issue and revoke at runtime, that is [LiteLLM](https://github.com/BerriAI/litellm).
+Keys are authentication; spend and budgets are kept per caller, in memory, through the [admin API](operations.md#admin-api). There is no per-caller routing, and keys are still revoked by editing the file and restarting. If you need keys you can issue and revoke at runtime, or spend that survives a restart, that is [LiteLLM](https://github.com/BerriAI/litellm).
+
+`server.admin_key` turns on the admin API under `/admin/*`, which reports each caller's spend and sets its budget. Without it those paths do not exist. It must differ from every API key, so a key that may spend can never raise its own budget. `server.require_budget: true` refuses any named caller with no budget set; since budgets live in memory, this keeps a caller from spending without limit between a restart and the next time its budget is set.
 
 Environment placeholders use `${NAME}`. `${NAME:-fallback}` is also supported. Configuration loading fails if a required variable is absent.
 
