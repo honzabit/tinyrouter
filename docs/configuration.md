@@ -7,6 +7,8 @@ server:
   host: ${TINYROUTER_HOST:-127.0.0.1}
   port: 8080
   api_key: ${TINYROUTER_API_KEY}
+  # admin_key: ${TINYROUTER_ADMIN_KEY}   # turns on /admin; keep it on loopback
+  # require_budget: false
   protect_observability: false
   max_body_bytes: 10485760
   idle_timeout_seconds: 0

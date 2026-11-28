@@ -432,7 +432,7 @@
           <a href="#quick-start">Quick start</a>
         </p>
         <ul class="facts">
-          <li><strong>~3,000</strong><span>lines of TypeScript</span></li>
+          <li><strong>~3,600</strong><span>lines of TypeScript</span></li>
           <li><strong>2</strong><span>runtime dependencies</span></li>
           <li><strong>1</strong><span>YAML file</span></li>
           <li><strong>0</strong><span>databases to run</span></li>
@@ -616,15 +616,31 @@ export ANTHROPIC_API_KEY=sk-ant-...</code></pre>
         <div class="card">
           <h3>Prometheus metrics</h3>
           <p>
-            Requests, attempts, tokens per model, and how every response body ended. Built in, with no
-            exporter to run.
+            Requests, attempts, tokens and cost per model, and how every response body ended. Built in,
+            with no exporter to run.
           </p>
         </div>
         <div class="card">
           <h3>Named API keys</h3>
           <p>
-            Give each caller its own key and revoke one by deleting a line. The name appears in the request
-            log, never in metrics.
+            Give each caller its own key and revoke one by deleting a line. A proxy you trust can name the
+            caller of each request in <code>x-tinyrouter-caller</code>. Names go in the log, never in metrics.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Cost per answer</h3>
+          <p>
+            Give a model its price and every answer gets a cost, from the usage the provider reported and
+            nothing else. Streams are always asked for usage, and one that ends without it is counted, never
+            priced at zero.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Budgets per caller</h3>
+          <p>
+            An admin API, behind its own key, reads each caller's spend and sets its budget. A caller that
+            has spent it is refused with <code>402</code> before anything goes upstream, and can ask
+            <code>/v1/budget</code> first. Held in memory, for a control plane of your own.
           </p>
         </div>
         <div class="card">
@@ -717,15 +733,15 @@ export ANTHROPIC_API_KEY=sk-ant-...</code></pre>
       <div class="grid">
         <a class="card" href="https://github.com/honzabit/tinyrouter/blob/main/docs/configuration.md">
           <h3>Configuration</h3>
-          <p>Every key, circuit breaking, request filters, finding model IDs</p>
+          <p>Every key, trusted fronts, prices, circuit breaking, request filters, finding model IDs</p>
         </a>
         <a class="card" href="https://github.com/honzabit/tinyrouter/blob/main/docs/routing.md">
           <h3>Routing contract</h3>
-          <p>What happens per request, and what each adapter translates</p>
+          <p>What happens per request, budgets included, and what each adapter translates</p>
         </a>
         <a class="card" href="https://github.com/honzabit/tinyrouter/blob/main/docs/operations.md">
           <h3>Operations</h3>
-          <p>Endpoints, metrics, the status page, shutdown, TLS</p>
+          <p>Endpoints, metrics, usage and cost, the admin API, the status page, shutdown, TLS</p>
         </a>
         <a class="card" href="https://github.com/honzabit/tinyrouter/blob/main/docs/development.md">
           <h3>Development</h3>

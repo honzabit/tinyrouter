@@ -4,6 +4,8 @@
 
 A request can name either an alias such as `smart` or a direct target such as `anthropic/claude-sonnet-4-6`.
 
+Before routing, a caller whose [budget](operations.md#admin-api) is spent is refused with `402 budget_exhausted`, so nothing goes upstream for it. A caller with a budget is routed only to targets that have a [price](configuration.md#prices-and-cost); the rest are skipped like a target that cannot represent the request, and a route with none answers `400 unpriced_target`.
+
 For each request TinyRouter:
 
 1. Resolves the alias to its ordered targets.
