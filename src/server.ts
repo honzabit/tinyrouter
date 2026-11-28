@@ -8,6 +8,7 @@ import { Metrics } from "./metrics.ts";
 import { createAdapters } from "./providers/index.ts";
 import { type Fetch, Router } from "./router.ts";
 import { chatRequestSchema } from "./types.ts";
+import type { DrainBounds } from "./usage.ts";
 import { VERSION } from "./version.ts";
 
 interface Caller {
@@ -289,13 +290,22 @@ export interface Gateway {
 
 export function createGateway(
   config: TinyRouterConfig,
-  options: { fetch?: Fetch; logger?: Logger } = {},
+  // drain is for tests, which cannot wait out the real bounds.
+  options: { fetch?: Fetch; logger?: Logger; drain?: DrainBounds } = {},
 ): Gateway {
   const metrics = new Metrics();
   const ledger = new Ledger();
   const logger = options.logger ?? jsonLogger;
   const keys = keyTable(config.server);
-  const router = new Router(config, createAdapters(config), metrics, options.fetch ?? fetch);
+  const router = new Router(
+    config,
+    createAdapters(config),
+    metrics,
+    options.fetch ?? fetch,
+    undefined,
+    undefined,
+    options.drain,
+  );
 
   const adminDigest = config.server.admin_key === undefined ? undefined : digest(config.server.admin_key);
 
@@ -610,8 +620,21 @@ export function createGateway(
         (charge) => {
           if (account !== undefined && charge.cost !== undefined) ledger.charge(account, charge.cost);
           // Whoever bills from the ledger needs to know what it could not
-          // charge, and for whom; the metric alone cannot say who.
-          if (charge.usage === undefined) {
+          // charge, or charged only a guess at, and for whom; the metrics
+          // alone cannot say who.
+          if (charge.estimate !== undefined) {
+            logger.log({
+              level: "warn",
+              event: "usage_estimated",
+              request_id: id,
+              provider: charge.target.providerId,
+              model: charge.target.model,
+              prompt_tokens: charge.estimate.prompt,
+              completion_tokens: charge.estimate.completion,
+              ...(charge.cost === undefined ? {} : { cost_microdollars: charge.cost }),
+              ...callerFields(caller),
+            });
+          } else if (charge.usage === undefined) {
             logger.log({
               level: "warn",
               event: "usage_missing",

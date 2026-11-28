@@ -37,6 +37,7 @@ export class Metrics {
   #bodies = new Map<string, number>();
   #cost = new Map<string, number>();
   #usageMissing = new Map<string, number>();
+  #usageEstimated = new Map<string, number>();
   #inFlight = 0;
   #overflow = 0;
 
@@ -88,6 +89,13 @@ export class Metrics {
   // left by the client before the usage frame - so its cost is unknown.
   usageMissing(labels: { provider: string; model: string }): void {
     this.#add(this.#usageMissing, labels.provider, labels.model, "", 1, "");
+  }
+
+  // Of those, a stream charged an estimate from the text it passed, because it
+  // stopped short of its usage frame. Its cost is in the cost counter, as a
+  // guess rather than as the provider's figure.
+  usageEstimated(labels: { provider: string; model: string }): void {
+    this.#add(this.#usageEstimated, labels.provider, labels.model, "", 1, "");
   }
 
   responseBody(labels: BodyLabels): void {
@@ -159,6 +167,17 @@ export class Metrics {
       const [provider = "", model = ""] = key.split("\u0000");
       lines.push(
         `tinyrouter_usage_missing_total{provider="${escapeLabel(provider)}",model="${escapeLabel(model)}"} ${value}`,
+      );
+    }
+
+    lines.push(
+      "# HELP tinyrouter_usage_estimated_total Streams with no usage reported that were charged an estimate from the text they passed.",
+      "# TYPE tinyrouter_usage_estimated_total counter",
+    );
+    for (const [key, value] of [...this.#usageEstimated].sort(([a], [b]) => a.localeCompare(b))) {
+      const [provider = "", model = ""] = key.split("\u0000");
+      lines.push(
+        `tinyrouter_usage_estimated_total{provider="${escapeLabel(provider)}",model="${escapeLabel(model)}"} ${value}`,
       );
     }
 

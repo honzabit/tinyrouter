@@ -630,9 +630,9 @@ export ANTHROPIC_API_KEY=sk-ant-...</code></pre>
         <div class="card">
           <h3>Cost per answer</h3>
           <p>
-            Give a model its price and every answer gets a cost, from the usage the provider reported and
-            nothing else. Streams are always asked for usage, and one that ends without it is counted, never
-            priced at zero.
+            Give a model its price and every answer gets a cost, from the usage the provider reported.
+            Streams are always asked for usage, an answer the client leaves is read on for it, and a stream
+            cut short of it is charged an estimate of the text it passed.
           </p>
         </div>
         <div class="card">

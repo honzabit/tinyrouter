@@ -104,6 +104,67 @@ function extractUsage(text: string): TokenUsage | undefined {
 // `cancelled` is the client's doing and is evidence of neither.
 export type StreamEnd = "completed" | "cancelled" | "failed";
 
+// What a body carried besides its usage, for when it carried none.
+export interface BodySeen {
+  // UTF-8 bytes of generated text in an SSE body's deltas: content,
+  // reasoning, refusals, and tool-call names and arguments. Zero for a body
+  // that is not a stream.
+  completionBytes: number;
+}
+
+// How long, and how far, a body is read on after its client cancels, for the
+// usage frame at its end. The provider generates and bills the answer whether
+// or not anyone is still reading, so reading on is how it gets charged. The
+// bounds keep a long answer from holding the upstream connection for nothing:
+// past them the body is let go and charged as it ended, which may be with no
+// usage at all.
+export interface DrainBounds {
+  ms: number;
+  bytes: number;
+}
+
+export const DEFAULT_DRAIN: DrainBounds = { ms: 120_000, bytes: 8 * 1024 * 1024 };
+
+function addBytes(text: unknown, utf8: TextEncoder): number {
+  return typeof text === "string" ? utf8.encode(text).byteLength : 0;
+}
+
+// The generated text in one SSE frame's data, as bytes. A frame that does
+// not parse, or is not a chat chunk, adds nothing.
+function deltaBytes(frame: string, utf8: TextEncoder): number {
+  const data = frame
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).replace(/^ /, ""))
+    .join("\n");
+  if (data === "" || data === "[DONE]" || !data.includes('"choices"')) return 0;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return 0;
+  }
+  const choices = (parsed as { choices?: unknown } | null)?.choices;
+  if (!Array.isArray(choices)) return 0;
+  let bytes = 0;
+  for (const choice of choices) {
+    const delta = (choice as { delta?: unknown } | null)?.delta;
+    if (delta === null || typeof delta !== "object") continue;
+    const fields = delta as Record<string, unknown>;
+    bytes += addBytes(fields.content, utf8);
+    bytes += addBytes(fields.reasoning_content, utf8);
+    bytes += addBytes(fields.reasoning, utf8);
+    bytes += addBytes(fields.refusal, utf8);
+    if (Array.isArray(fields.tool_calls)) {
+      for (const call of fields.tool_calls) {
+        const fn = (call as { function?: { name?: unknown; arguments?: unknown } } | null)?.function;
+        bytes += addBytes(fn?.name, utf8) + addBytes(fn?.arguments, utf8);
+      }
+    }
+  }
+  return bytes;
+}
+
 // Passes the body through untouched while watching it for the usage the
 // provider reported, so accounting never changes what the client receives.
 // Streaming requests only carry usage when the client asks for it, so a stream
@@ -115,23 +176,73 @@ export function observeUsage(
   record: (usage: TokenUsage) => void,
   // Also given the usage, or undefined when the body carried none, so one
   // place can settle both how a body ended and what it cost.
-  onEnd?: (end: StreamEnd, usage: TokenUsage | undefined) => void,
+  onEnd?: (end: StreamEnd, usage: TokenUsage | undefined, seen: BodySeen) => void,
+  drainBounds: DrainBounds = DEFAULT_DRAIN,
 ): Response {
   if (response.body === null) {
-    onEnd?.("completed", undefined);
+    onEnd?.("completed", undefined, { completionBytes: 0 });
     return response;
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
+  const utf8 = new TextEncoder();
+  const sse = (response.headers.get("content-type") ?? "").startsWith("text/event-stream");
   let tail = "";
+  // An SSE frame not yet whole. Held only to count its text, so one that
+  // grows past the tail window is dropped rather than held without bound.
+  let pending = "";
+  let completionBytes = 0;
   let ended = false;
+  let cancelled = false;
+
+  const take = (text: string) => {
+    tail += text;
+    if (tail.length > TAIL_CHARS) tail = tail.slice(-TAIL_CHARS);
+    if (!sse) return;
+    pending += text;
+    const frames = pending.split(/\r?\n\r?\n/);
+    pending = frames.pop() ?? "";
+    for (const frame of frames) completionBytes += deltaBytes(frame, utf8);
+    if (pending.length > TAIL_CHARS) pending = "";
+  };
 
   const finish = (end: StreamEnd) => {
     if (ended) return;
     ended = true;
+    if (sse && pending !== "") completionBytes += deltaBytes(pending, utf8);
     const usage = extractUsage(tail);
     if (usage !== undefined) record(usage);
-    onEnd?.(end, usage);
+    onEnd?.(end, usage, { completionBytes });
+  };
+
+  // Reads what is left of a body nobody is reading any more, up to the
+  // bounds, so the usage at its end is still seen.
+  const drain = async () => {
+    let read = 0;
+    const timer = setTimeout(() => {
+      void reader.cancel(new Error("Stopped reading a cancelled body.")).catch(() => {});
+    }, drainBounds.ms);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          take(decoder.decode());
+          break;
+        }
+        read += value.byteLength;
+        take(decoder.decode(value, { stream: true }));
+        if (read > drainBounds.bytes) {
+          void reader.cancel(new Error("Stopped reading a cancelled body.")).catch(() => {});
+          break;
+        }
+      }
+    } catch {
+      // The provider broke off, or a bound cut the read short. Either way,
+      // what was read is all there is to charge.
+    } finally {
+      clearTimeout(timer);
+    }
+    finish("cancelled");
   };
 
   const body = new ReadableStream<Uint8Array>({
@@ -140,6 +251,8 @@ export function observeUsage(
       try {
         result = await reader.read();
       } catch (error) {
+        // A read the client cancelled under is the drain's to settle.
+        if (cancelled) return;
         // The provider cut its own stream short. The client has to see that,
         // but everything it sent before the break was still generated - and
         // charged for - so it still counts.
@@ -148,21 +261,28 @@ export function observeUsage(
         return;
       }
       const { done, value } = result;
+      // The client cancelled while this read was waiting. Its chunk still
+      // came before anything the drain reads, so it is counted, not sent.
+      if (cancelled) {
+        if (!done) take(decoder.decode(value, { stream: true }));
+        return;
+      }
       if (done) {
-        tail += decoder.decode();
+        take(decoder.decode());
         finish("completed");
         controller.close();
         return;
       }
-      tail += decoder.decode(value, { stream: true });
-      if (tail.length > TAIL_CHARS) tail = tail.slice(-TAIL_CHARS);
+      take(decoder.decode(value, { stream: true }));
       controller.enqueue(value);
     },
-    cancel(reason) {
-      // The client went away, but the provider already generated - and charged
-      // for - everything seen so far, so it still counts.
-      finish("cancelled");
-      void reader.cancel(reason).catch(() => {});
+    cancel() {
+      // The client went away, but the provider goes on generating - and
+      // billing - the rest of the answer, and reports what it all came to
+      // only at the end. Read on for that rather than letting it go.
+      if (ended) return;
+      cancelled = true;
+      void drain();
     },
   });
 

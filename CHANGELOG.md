@@ -2,6 +2,13 @@
 
 Notable changes per release. Versions follow semantic versioning with the 0.x caveat that **minor bumps carry the breaking changes**; patches are fixes. Dates are UTC.
 
+## Unreleased
+
+### Fixed
+
+- A client that leaves an answer no longer gets it free ([#16](https://github.com/honzabit/tinyrouter/issues/16)). Once a provider has started answering, the client leaving no longer aborts the upstream request. TinyRouter reads the rest of the body for the usage at its end and charges it, whether the answer is a stream or a completion. Reading on stops after two minutes or 8 MiB, and `timeout_ms` still bounds each gap. A caller could otherwise stream an answer to just before its usage frame and disconnect.
+- A stream that stops before its usage frame after passing generated text is charged an estimate, where it used to be charged nothing. That covers a stream the provider cut, and one whose read-on hit a bound. The estimate is the prompt and the generated text at four UTF-8 bytes a token, with 1,500 tokens per image or other non-text part. It is counted in the new `tinyrouter_usage_estimated_total{provider,model}`, and logged as `usage_estimated` with the estimated tokens and cost. Such a stream is still counted in `tinyrouter_usage_missing_total`.
+
 ## 0.11.0 — 2026-11-28
 
 ### Added
