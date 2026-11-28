@@ -990,4 +990,82 @@ routes:
     expect(response.status).toBe(400);
     expect(body.error.type).toBe("invalid_request_error");
   });
+
+  describe("callers named by a trusted front", () => {
+    function frontGateway(logs: Array<Record<string, unknown>> = []) {
+      const config = parseConfig(`
+server:
+  api_keys:
+    front:
+      key: front-secret
+      names_callers: true
+    alice: alice-secret
+providers:
+  mock:
+    type: openai-compatible
+    base_url: https://mock.test/v1
+routes:
+  fast: [mock/model-a]
+`);
+      return createGateway(config, {
+        logger: { log: (record) => logs.push(record as unknown as Record<string, unknown>) },
+        fetch: async () => Response.json({ id: "ok", choices: [] }),
+      });
+    }
+    const call = (gateway: ReturnType<typeof frontGateway>, key: string, caller?: string) =>
+      gateway.fetch(
+        new Request("http://test/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${key}`,
+            ...(caller === undefined ? {} : { "x-tinyrouter-caller": caller }),
+          },
+          body: JSON.stringify({ model: "fast", messages: [{ role: "user", content: "hi" }] }),
+        }),
+      );
+
+    test("logs the caller the front names, beside the front's own name", async () => {
+      const logs: Array<Record<string, unknown>> = [];
+      const gateway = frontGateway(logs);
+      expect((await call(gateway, "front-secret", "sandbox-7")).status).toBe(200);
+      expect(logs.at(-1)).toMatchObject({ event: "request_completed", client: "front", caller: "sandbox-7" });
+
+      // Without the header the front is its own caller, as any key is.
+      expect((await call(gateway, "front-secret")).status).toBe(200);
+      expect(logs.at(-1)?.client).toBe("front");
+      expect(logs.at(-1)?.caller).toBeUndefined();
+    });
+
+    test("refuses the header from a key that may not name callers", async () => {
+      const logs: Array<Record<string, unknown>> = [];
+      const gateway = frontGateway(logs);
+      const response = await call(gateway, "alice-secret", "sandbox-7");
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("caller_not_allowed");
+      expect(logs.at(-1)).toMatchObject({ event: "request_rejected", client: "alice" });
+      // A bad key is still a 401, whatever it claims to be acting for.
+      expect((await call(gateway, "nope", "sandbox-7")).status).toBe(401);
+    });
+
+    test("refuses a caller name that is not a name, or is another key's", async () => {
+      const gateway = frontGateway();
+      for (const bad of ["", "-lead", "has space", "a/b", "x".repeat(129), "alice", "front"]) {
+        const response = await call(gateway, "front-secret", bad);
+        expect(response.status).toBe(400);
+        expect(((await response.json()) as { error: { code: string } }).error.code).toBe("invalid_caller");
+      }
+      expect((await call(gateway, "front-secret", "x".repeat(128))).status).toBe(200);
+    });
+
+    test("refuses the header on a gateway with a single key or none", async () => {
+      const gateway = createTestGateway();
+      const response = await gateway.fetch(
+        new Request("http://test/v1/models", {
+          headers: { authorization: "Bearer gateway-secret", "x-tinyrouter-caller": "sandbox-7" },
+        }),
+      );
+      expect(response.status).toBe(400);
+    });
+  });
 });

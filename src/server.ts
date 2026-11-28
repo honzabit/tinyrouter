@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { TinyRouterConfig } from "./config.ts";
+import { identifier, keySecret, type TinyRouterConfig } from "./config.ts";
 import { clientClosedRequest, errorResponse, GatewayError, unknownErrorResponse } from "./errors.ts";
 import type { Logger } from "./logger.ts";
 import { jsonLogger } from "./logger.ts";
@@ -14,7 +14,16 @@ interface Caller {
   // apart. A single api_key names nobody, so a log line gains nothing from a
   // constant field repeated on every request.
   client?: string;
+  // Who the request is for, as named by a key that may name its callers.
+  // Absent otherwise, and then the key's own name stands for the caller.
+  caller?: string;
+  // Set only on a key marked names_callers.
+  namesCallers?: boolean;
 }
+
+// The header a trusted front uses to say who a request is for.
+const CALLER_HEADER = "x-tinyrouter-caller";
+const MAX_CALLER_LENGTH = 128;
 
 // Comparing digests rather than the secrets themselves. They are a fixed 32
 // bytes, so every key costs identical work and the time a rejection takes says
@@ -27,7 +36,7 @@ interface KeyTable {
   // No key configured at all: the gateway is open and says so once, here,
   // rather than at each place that asks.
   open: boolean;
-  entries: Array<{ name?: string; digest: Buffer }>;
+  entries: Array<{ name?: string; digest: Buffer; namesCallers: boolean }>;
 }
 
 // Built once at construction: hashing every configured secret on every request
@@ -36,13 +45,15 @@ function keyTable(server: TinyRouterConfig["server"]): KeyTable {
   if (server.api_keys !== undefined) {
     return {
       open: false,
-      entries: Object.entries(server.api_keys).map(([name, secret]) => ({
+      entries: Object.entries(server.api_keys).map(([name, value]) => ({
         name,
-        digest: digest(secret),
+        digest: digest(keySecret(value)),
+        namesCallers: typeof value !== "string" && value.names_callers,
       })),
     };
   }
-  if (server.api_key !== undefined) return { open: false, entries: [{ digest: digest(server.api_key) }] };
+  if (server.api_key !== undefined)
+    return { open: false, entries: [{ digest: digest(server.api_key), namesCallers: false }] };
   return { open: true, entries: [] };
 }
 
@@ -62,10 +73,50 @@ function authorize(request: Request, keys: KeyTable): Caller | undefined {
   let found: Caller | undefined;
   for (const entry of keys.entries) {
     if (timingSafeEqual(presented, entry.digest) && found === undefined) {
-      found = entry.name === undefined ? {} : { client: entry.name };
+      found = entry.name === undefined ? {} : { client: entry.name, namesCallers: entry.namesCallers };
     }
   }
   return found;
+}
+
+function badCaller(message: string, code: string): GatewayError {
+  return new GatewayError({ message, status: 400, type: "invalid_request_error", code });
+}
+
+// Settles who an authorized /v1 request is for. Only a key marked
+// names_callers may say, and what it says is checked rather than trusted
+// blindly: the name ends up in logs and in accounting, so it has to be a name.
+// It may not be a configured key's name either, or a front could have its
+// traffic counted as another key's - the matched key's name is never
+// overridden, only joined by the caller's.
+function nameCaller(request: Request, caller: Caller, keys: KeyTable): Caller {
+  const named = request.headers.get(CALLER_HEADER);
+  if (named === null) return caller;
+  if (caller.namesCallers !== true) {
+    // Refused rather than ignored: a client sending it believes it is being
+    // counted as someone, and silently counting it as itself would be a
+    // surprise discovered on an invoice.
+    throw badCaller(`Only a key marked names_callers may send ${CALLER_HEADER}.`, "caller_not_allowed");
+  }
+  if (named.length === 0 || named.length > MAX_CALLER_LENGTH || !identifier.test(named)) {
+    throw badCaller(
+      `${CALLER_HEADER} must be 1-${MAX_CALLER_LENGTH} letters, digits, '_', '.' or '-', starting with a letter or digit.`,
+      "invalid_caller",
+    );
+  }
+  if (keys.entries.some((entry) => entry.name === named)) {
+    throw badCaller(`${CALLER_HEADER} may not name a configured key.`, "invalid_caller");
+  }
+  return { ...caller, caller: named };
+}
+
+// The fields a log line carries about who made a request: the key that
+// matched, and the caller a front named, when there is one.
+function callerFields(caller: Caller | undefined): { client?: string; caller?: string } {
+  return {
+    ...(caller?.client === undefined ? {} : { client: caller.client }),
+    ...(caller?.caller === undefined ? {} : { caller: caller.caller }),
+  };
 }
 
 function requestId(request: Request): string {
@@ -297,8 +348,8 @@ export function createGateway(
       return withCors(Response.json({ name: "TinyRouter", version: VERSION, status: "ok" }), cors);
     }
 
-    const caller = url.pathname.startsWith("/v1/") ? authorize(request, keys) : undefined;
-    if (url.pathname.startsWith("/v1/") && caller === undefined) {
+    const authorized = url.pathname.startsWith("/v1/") ? authorize(request, keys) : undefined;
+    if (url.pathname.startsWith("/v1/") && authorized === undefined) {
       // Never the presented credential, only that one was refused.
       logger.log({
         level: "warn",
@@ -326,6 +377,24 @@ export function createGateway(
         // the wrong thing.
         shared,
       );
+    }
+
+    let caller: Caller | undefined;
+    try {
+      caller = authorized === undefined ? undefined : nameCaller(request, authorized, keys);
+    } catch (error) {
+      if (!(error instanceof GatewayError)) throw error;
+      logger.log({
+        level: "warn",
+        event: "request_rejected",
+        request_id: id,
+        path: url.pathname,
+        error_type: error.code ?? error.type,
+        ...callerFields(authorized),
+      });
+      metrics.requestStarted();
+      metrics.requestFinished({ provider: "none", model: "unknown", status: String(error.status) });
+      return withCors(errorResponse(error, id), shared);
     }
 
     if (url.pathname === "/v1/models" && request.method === "GET") {
@@ -404,7 +473,7 @@ export function createGateway(
         stream: input.stream === true,
         duration_ms: Math.round(performance.now() - startedAt),
         attempts: result.attempts,
-        ...(caller?.client === undefined ? {} : { client: caller.client }),
+        ...callerFields(caller),
         ...(result.redactions > 0 ? { redactions: result.redactions } : {}),
       });
       return result.response;
@@ -420,7 +489,7 @@ export function createGateway(
           error_type: error.type,
           duration_ms: Math.round(performance.now() - startedAt),
           attempts: error.attempts,
-          ...(caller?.client === undefined ? {} : { client: caller.client }),
+          ...callerFields(caller),
         });
         return errorResponse(error, id);
       }

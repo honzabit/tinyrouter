@@ -2,6 +2,12 @@
 
 Notable changes per release. Versions follow semantic versioning with the 0.x caveat that **minor bumps carry the breaking changes**; patches are fixes. Dates are UTC.
 
+## Unreleased
+
+### Added
+
+- A named key can belong to a trusted front, a proxy that authenticates its own users and forwards their calls with one key. Marked `names_callers: true` in `server.api_keys` (as `{ key, names_callers }` in place of the plain secret), it may name who each request is for in an `x-tinyrouter-caller` header. That caller is logged as `caller`, beside the key's name as `client`. A caller name is checked (1–128 letters, digits, `_`, `.` or `-`, and never a configured key's name) and refused with `400 invalid_caller` otherwise. Any other key sending the header is refused with `400 caller_not_allowed` rather than silently counted as itself.
+
 ## 0.10.0 — 2026-10-22
 
 ### Breaking

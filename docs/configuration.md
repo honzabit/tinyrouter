@@ -66,6 +66,19 @@ server:
 
 Set one or the other, never both — loading rejects the pair rather than guessing which wins. Every key is compared on each request with no early exit, so how long a reply takes says nothing about which key came closest. The name of the matching key appears in the request log as `client`, which is where attribution belongs: `/metrics` is open by default, and a label there would publish who your callers are and how much each uses to anyone who can reach the port.
 
+A key can instead belong to a trusted front — a proxy in front of TinyRouter that authenticates its own users and forwards their calls with one key. Mark it `names_callers: true` and it may say who each request is for in an `x-tinyrouter-caller` header:
+
+```yaml
+server:
+  api_keys:
+    front:
+      key: ${FRONT_KEY}
+      names_callers: true
+    ci: ${CI_KEY}
+```
+
+The named caller is logged as `caller`, beside the key's own name as `client`, which it joins rather than replaces. A caller name is 1–128 letters, digits, `_`, `.` or `-`, starting with a letter or digit, and may not be the name of a configured key, so a front cannot have its traffic attributed to another key. Anything else is refused with `400 invalid_caller`. The header from any other key, or from a gateway with a single `api_key` or none, is refused with `400 caller_not_allowed` rather than ignored, since a client sending it expects to be counted as someone. A request from the front without the header is the front's own. TinyRouter trusts the name as given: whoever holds the front's key can name any caller, so give that key only to the proxy, and make sure the proxy sets the header itself rather than passing along one from its users.
+
 This is authentication, not accounts. There are no per-caller budgets, quotas, or routes, and revoking one means editing the file and restarting. If you need spend limits or keys you can issue and revoke at runtime, that is [LiteLLM](https://github.com/BerriAI/litellm).
 
 Environment placeholders use `${NAME}`. `${NAME:-fallback}` is also supported. Configuration loading fails if a required variable is absent.
