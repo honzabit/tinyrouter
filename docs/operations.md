@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | `POST /v1/chat/completions` | Configured bearer token | Inference |
 | `GET /v1/models` | Configured bearer token | Routes and referenced targets |
+| `GET /v1/budget` | Configured bearer token | The caller's own budget left and spend |
 | `GET /healthz` | None | Process health |
 | `GET /readyz` | None, or `api_key` | Configuration readiness |
 | `GET /metrics` | None, or `api_key` | Prometheus metrics |
@@ -60,6 +61,14 @@ Once a caller's budget left is `0` or less, its next call is refused with `402` 
 ```
 
 A call already running is never stopped: it finishes, and what it costs is still charged, so a budget can end below zero. Calls that start together while some budget is left can all overshoot it the same way. A caller with a budget is routed only to priced targets, since anything else would be spend the budget never sees; a route with none answers `400 unpriced_target`.
+
+`GET /v1/budget` gives a caller its own figures, so a client can stop before it is refused rather than learn from a `402`. The caller is the one its key or trusted front names, never one from the request:
+
+```json
+{ "caller": "sandbox-1", "spent_microdollars": 41250, "budget_left_microdollars": 958750, "since": "2026-11-28T10:00:00.000Z" }
+```
+
+`budget_left_microdollars` is `null` when no budget is set. A key that names no caller (a single `api_key`, or an open gateway) gets `404 no_caller`.
 
 TinyRouter logs a warning at startup when `server.api_key` is unset and the host is not loopback — that combination leaves `/v1` endpoints open to anyone who can reach the address. On SIGINT or SIGTERM it drains in-flight requests, including active streams, for up to ten seconds before closing the remaining connections.
 

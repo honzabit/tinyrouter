@@ -256,3 +256,62 @@ providers:
     expect(JSON.stringify(redactConfig(config()))).not.toContain("admin-secret");
   });
 });
+
+describe("GET /v1/budget", () => {
+  test("tells a caller its own budget left and spend", async () => {
+    const { adminCall, complete, gateway } = setup();
+    const budget = (caller?: string) =>
+      gateway.fetch(
+        new Request("http://test/v1/budget", {
+          headers: {
+            authorization: "Bearer front-secret",
+            ...(caller === undefined ? {} : { "x-tinyrouter-caller": caller }),
+          },
+        }),
+      );
+
+    const fresh = await budget("sandbox-1");
+    expect(fresh.status).toBe(200);
+    expect(await fresh.json()).toMatchObject({
+      caller: "sandbox-1",
+      spent_microdollars: 0,
+      budget_left_microdollars: null,
+    });
+
+    await adminCall("PUT", "/admin/callers/sandbox-1", { budget_left_microdollars: 1000 });
+    await complete("sandbox-1");
+    const after = (await (await budget("sandbox-1")).json()) as Record<string, unknown>;
+    expect(after).toMatchObject({
+      caller: "sandbox-1",
+      spent_microdollars: COST,
+      budget_left_microdollars: 1000 - COST,
+    });
+    expect(typeof after.since).toBe("string");
+    // The boot id is the admin reader's business; a caller has no use for it.
+    expect(after.boot_id).toBeUndefined();
+
+    // Without the header the front sees its own account, not anyone else's.
+    expect(await (await budget()).json()).toMatchObject({ caller: "front", spent_microdollars: 0 });
+    // And it still answers to a key, like everything under /v1.
+    expect((await gateway.fetch(new Request("http://test/v1/budget"))).status).toBe(401);
+  });
+
+  test("has nothing to report for a key that names no caller", async () => {
+    const gateway = createGateway(
+      parseConfig(`
+server:
+  api_key: only-key
+providers:
+  mock:
+    type: openai-compatible
+    base_url: https://mock.test/v1
+`),
+      { logger: silentLogger, fetch: async () => answer() },
+    );
+    const response = await gateway.fetch(
+      new Request("http://test/v1/budget", { headers: { authorization: "Bearer only-key" } }),
+    );
+    expect(response.status).toBe(404);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe("no_caller");
+  });
+});
