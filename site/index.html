@@ -638,9 +638,10 @@ export ANTHROPIC_API_KEY=sk-ant-...</code></pre>
         <div class="card">
           <h3>Budgets per caller</h3>
           <p>
-            An admin API, behind its own key, reads each caller's spend and sets its budget. A caller that
-            has spent it is refused with <code>402</code> before anything goes upstream, and can ask
-            <code>/v1/budget</code> first. Held in memory, for a control plane of your own.
+            An admin API, behind its own key, reads each caller's spend and sets its budget. Each call
+            reserves its worst case while it runs, so calls started together cannot overspend it. One that
+            does not fit is refused with <code>402</code> before anything goes upstream, and a caller can
+            ask <code>/v1/budget</code> first. Held in memory, for a control plane of your own.
           </p>
         </div>
         <div class="card">

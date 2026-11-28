@@ -49,7 +49,7 @@ All amounts are integer micro-dollars. Spend comes from [prices](configuration.m
 {
   "boot_id": "6f1c…",
   "since": "2026-11-28T10:00:00.000Z",
-  "callers": [{ "name": "sandbox-1", "spent_microdollars": 41250, "budget_left_microdollars": 958750 }]
+  "callers": [{ "name": "sandbox-1", "spent_microdollars": 41250, "budget_left_microdollars": 958750, "reserved_microdollars": 0 }]
 }
 ```
 
@@ -59,18 +59,28 @@ All amounts are integer micro-dollars. Spend comes from [prices](configuration.m
 
 `DELETE /admin/callers/{name}` forgets a caller's spend and budget, answering `204` whether or not it was known. Read its spend first.
 
-Once a caller's budget left is `0` or less, its next call is refused with `402` before anything goes upstream:
+A caller with a budget has each call's worst case **reserved** when the call starts. The reserve is held against what is left while the call runs, then settled to what the call actually cost when its body ends, which releases the rest. A call that fails reserves nothing in the end. So calls started together cannot each spend what only one of them could. `reserved_microdollars` is what the caller's calls in flight hold right now. `budget_left_microdollars` does not include it: it is still the budget less what has been charged, so `PUT` keeps meaning what it did.
+
+A call's worst case is its estimated prompt at the `input` price plus its output limit at the `output` price, taking the most expensive priced target on its route. The prompt is estimated at four UTF-8 bytes a token (see [Usage and cost](#usage-and-cost)). The output limit is the first of these that applies:
+
+1. the request's `max_completion_tokens` or `max_tokens`;
+2. the price's [`max_output_tokens`](configuration.md#prices-and-cost);
+3. for an `anthropic` provider, its `default_max_tokens`, which it sends upstream in the request's place.
+
+**A request with none of these has nothing to bound what it could cost, so it reserves everything the caller has left and runs alone.** While it runs, the caller's other calls are refused. Its overshoot is at most that one call, as it was before reservations. Clients that send no `max_tokens`, such as most coding agents, can run several calls at once if every priced model on their routes has a `max_output_tokens`.
+
+A call is refused with `402` before anything goes upstream when nothing is left or its worst case does not fit in what is left:
 
 ```json
-{ "error": { "message": "This caller's budget is exhausted.", "type": "insufficient_quota", "code": "budget_exhausted" } }
+{ "error": { "message": "This call could cost up to 1005 micro-dollars, and this caller has 100 left that its calls in flight do not hold. A lower max_tokens may fit.", "type": "insufficient_quota", "code": "budget_exhausted" } }
 ```
 
-A call already running is never stopped: it finishes, and what it costs is still charged, so a budget can end below zero. Calls that start together while some budget is left can all overshoot it the same way. A caller with a budget is routed only to priced targets, since anything else would be spend the budget never sees; a route with none answers `400 unpriced_target`.
+A call already running is never stopped. It finishes, and what it costs is charged. A budget stays at or above zero as long as the prompt estimate holds and `max_output_tokens` is the model's real limit. It can still end slightly below zero when a prompt is under-estimated, or when a `PUT` lowers a budget below what calls in flight hold. A caller with a budget is routed only to priced targets, since anything else would be spend the budget never sees; a route with none answers `400 unpriced_target`.
 
 `GET /v1/budget` gives a caller its own figures, so a client can stop before it is refused rather than learn from a `402`. The caller is the one its key or trusted front names, never one from the request:
 
 ```json
-{ "caller": "sandbox-1", "spent_microdollars": 41250, "budget_left_microdollars": 958750, "since": "2026-11-28T10:00:00.000Z" }
+{ "caller": "sandbox-1", "spent_microdollars": 41250, "budget_left_microdollars": 958750, "reserved_microdollars": 0, "since": "2026-11-28T10:00:00.000Z" }
 ```
 
 `budget_left_microdollars` is `null` when no budget is set. A key that names no caller (a single `api_key`, or an open gateway) gets `404 no_caller`.

@@ -210,6 +210,37 @@ export class Router {
     };
   }
 
+  // The most a request could cost on any priced target of its route, in
+  // micro-dollars: its prompt, estimated, at the input price, plus its output
+  // limit at the output price. The limit is the request's max_tokens (or
+  // max_completion_tokens), else the price's max_output_tokens, else an
+  // Anthropic provider's default_max_tokens, which it sends in the request's
+  // place. undefined when a priced target has none of these, since nothing
+  // then bounds what it could cost. Unpriced targets are left out: a caller
+  // with a budget is never routed to them.
+  worstCaseMicros(input: ChatCompletionRequest): number | undefined {
+    const requested =
+      typeof input.max_completion_tokens === "number"
+        ? input.max_completion_tokens
+        : typeof input.max_tokens === "number"
+          ? input.max_tokens
+          : undefined;
+    const prompt = estimatePromptTokens(input);
+    let worst = 0;
+    for (const target of this.resolve(input.model)) {
+      const provider = this.config.providers[target.providerId];
+      const price = provider?.prices[target.model];
+      if (provider === undefined || price === undefined) continue;
+      const output =
+        requested ??
+        price.max_output_tokens ??
+        (provider.type === "anthropic" ? provider.default_max_tokens : undefined);
+      if (output === undefined) return undefined;
+      worst = Math.max(worst, prompt * price.input + output * price.output);
+    }
+    return Math.ceil(worst);
+  }
+
   listModels(): Array<{ id: string; targets: string[]; kind: "route" | "target" }> {
     const aliases = Object.entries(this.config.routes).map(([id, targets]) => ({
       id,

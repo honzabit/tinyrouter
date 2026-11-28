@@ -4,6 +4,10 @@ Notable changes per release. Versions follow semantic versioning with the 0.x ca
 
 ## Unreleased
 
+### Changed
+
+- Calls started together can no longer all pass a caller's budget ([#17](https://github.com/honzabit/tinyrouter/issues/17)). Each call of a caller with a budget reserves its worst case when it starts: its estimated prompt at the input price, plus its output limit at the output price, on the most expensive priced target of its route. The reserve is settled to the real cost when the call's body ends, or released if the call fails. A call whose worst case does not fit in what is left is refused with `402 budget_exhausted`, and the message says what it could cost and what is left. The output limit is the request's `max_completion_tokens` or `max_tokens`, else the new optional `max_output_tokens` in a model's price, else an Anthropic provider's `default_max_tokens`. A request with none of these reserves all the caller has left, so it runs alone, and the caller's other calls are refused until it ends. `GET /admin/callers`, `PUT` and `GET /v1/budget` now also return `reserved_microdollars`. `budget_left_microdollars` is unchanged and does not include it. Against a mock provider, 8 calls at once with $0.0005 left now admit 2 and leave +88 µ$; in the #17 trial on 0.11.0, all 8 were admitted and the budget ended at -$0.0012.
+
 ### Fixed
 
 - A client that leaves an answer no longer gets it free ([#16](https://github.com/honzabit/tinyrouter/issues/16)). Once a provider has started answering, the client leaving no longer aborts the upstream request. TinyRouter reads the rest of the body for the usage at its end and charges it, whether the answer is a stream or a completion. Reading on stops after two minutes or 8 MiB, and `timeout_ms` still bounds each gap. A caller could otherwise stream an answer to just before its usage frame and disconnect.
