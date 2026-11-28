@@ -395,6 +395,10 @@ function anthropicStream(
   let promptTokens = 0;
   let cachedTokens = 0;
   let completionTokens = 0;
+  // output_tokens arrives in message_delta, near the end. A stream cut off
+  // before it reports no usage rather than a prompt-only count that would
+  // read as an answer costing nothing to generate.
+  let sawFinalUsage = false;
   const notePrompt = (usage: AnthropicUsage | null | undefined) => {
     const prompt = promptFromAnthropic(usage);
     if (prompt === undefined) return;
@@ -418,7 +422,7 @@ function anthropicStream(
   // chunk whose choices array is empty, immediately before [DONE].
   const finalChunks = (): Uint8Array[] => {
     const output: Uint8Array[] = [];
-    if (includeUsage) {
+    if (includeUsage && sawFinalUsage) {
       output.push(
         formatSse({
           id,
@@ -484,6 +488,7 @@ function anthropicStream(
         return [];
       }
       if (type === "message_delta") {
+        if (value.usage?.output_tokens != null) sawFinalUsage = true;
         completionTokens = value.usage?.output_tokens ?? completionTokens;
         // message_delta's usage is cumulative and may restate the prompt,
         // cache counts included; when it does, it is the later word.

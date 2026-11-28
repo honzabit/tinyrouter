@@ -343,6 +343,10 @@ function geminiStream(
   let done = false;
   let toolIndex = 0;
   let usage: JsonObject | undefined;
+  // Gemini repeats usageMetadata as it goes, so counts seen before the
+  // finishing chunk are partial. A stream cut off before it finished reports
+  // no usage rather than a partial count that would read as the whole.
+  let finished = false;
 
   const chunk = (delta: { [key: string]: JsonValue }, reason: string | null = null): Uint8Array =>
     formatSse({
@@ -357,7 +361,7 @@ function geminiStream(
   // chunk whose choices array is empty, immediately before [DONE].
   const finalChunks = (): Uint8Array[] => {
     const output: Uint8Array[] = [];
-    if (includeUsage) {
+    if (includeUsage && finished && usage !== undefined) {
       output.push(
         formatSse({
           id,
@@ -365,7 +369,7 @@ function geminiStream(
           created,
           model,
           choices: [],
-          usage: (usage ?? usageFromGemini(undefined)) as JsonValue,
+          usage: usage as JsonValue,
         }),
       );
     }
@@ -433,6 +437,7 @@ function geminiStream(
           }
         }
         if (candidate.finishReason != null) {
+          finished = true;
           output.push(chunk({}, geminiFinishReason(candidate.finishReason, hasTools)));
         }
       }

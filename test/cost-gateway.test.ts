@@ -140,4 +140,95 @@ providers:
     expect(() => withPrice("{ input: 1 }")).toThrow(ConfigError);
     expect(() => withPrice("{ input: 1, output: 2, cache_write: 3 }")).toThrow(ConfigError);
   });
+
+  describe("usage is always requested", () => {
+    const asked =
+      'data: {"choices":[{"index":0,"delta":{"content":"ok"}}],"usage":null}\n\n' +
+      'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n' +
+      "data: [DONE]\n\n";
+    const unasked = 'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n' + "data: [DONE]\n\n";
+
+    test("asks upstream for usage and hands the client the stream it asked for", async () => {
+      const sent: Array<Record<string, unknown>> = [];
+      const target = gateway(async (request) => {
+        sent.push((await request.json()) as Record<string, unknown>);
+        return new Response(asked, { headers: { "content-type": "text/event-stream" } });
+      });
+      const response = await call(
+        target,
+        { model: "priced", stream: true, stream_options: { include_usage: false } },
+        { "x-tinyrouter-caller": "sandbox-5" },
+      );
+      expect(await response.text()).toBe(unasked);
+      expect(sent[0]?.stream_options).toEqual({ include_usage: true });
+      expect(target.ledger.spent("sandbox-5")).toBe(10 * 2 + 2 * 8);
+
+      // A client that asked gets the frame, as before.
+      const askedFor = await call(target, {
+        model: "priced",
+        stream: true,
+        stream_options: { include_usage: true },
+      });
+      expect(await askedFor.text()).toBe(asked);
+    });
+
+    test("leaves a server that cannot take stream_options alone when told to", async () => {
+      const sent: Array<Record<string, unknown>> = [];
+      const config = parseConfig(
+        CONFIG.replace(
+          "base_url: https://mock.test/v1",
+          "base_url: https://mock.test/v1\n    stream_usage: forward",
+        ),
+      );
+      const target = createGateway(config, {
+        logger: silentLogger,
+        fetch: async (request) => {
+          sent.push((await request.json()) as Record<string, unknown>);
+          return new Response(unasked, { headers: { "content-type": "text/event-stream" } });
+        },
+      });
+      await (await call(target, { model: "priced", stream: true })).text();
+      expect(sent[0]?.stream_options).toBeUndefined();
+    });
+
+    test("counts a stream that ends with no usage instead of pricing it at zero", async () => {
+      const logs: Array<Record<string, unknown>> = [];
+      const target = createGateway(parseConfig(CONFIG), {
+        logger: { log: (record) => logs.push(record as unknown as Record<string, unknown>) },
+        // The provider cut the stream before its usage frame.
+        fetch: async () => new Response(unasked, { headers: { "content-type": "text/event-stream" } }),
+      });
+      await (
+        await call(target, { model: "priced", stream: true }, { "x-tinyrouter-caller": "sandbox-6" })
+      ).text();
+      expect(target.ledger.spent("sandbox-6")).toBe(0);
+      const metrics = await (await target.fetch(new Request("http://test/metrics"))).text();
+      expect(metrics).toContain('tinyrouter_usage_missing_total{provider="mock",model="model-a"} 1');
+      expect(logs.find((record) => record.event === "usage_missing")).toMatchObject({
+        caller: "sandbox-6",
+        provider: "mock",
+        model: "model-a",
+      });
+    });
+
+    test("counts a stream the client cancels before its usage arrives", async () => {
+      const target = gateway(async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"o"}}]}\n\n'));
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      });
+      const response = await call(target, { model: "priced", stream: true });
+      const reader = response.body?.getReader();
+      await reader?.read();
+      await reader?.cancel();
+      // Cancelling reaches the usage watcher through the stream pipeline,
+      // which settles on a later turn.
+      await Bun.sleep(10);
+      const metrics = await (await target.fetch(new Request("http://test/metrics"))).text();
+      expect(metrics).toContain('tinyrouter_usage_missing_total{provider="mock",model="model-a"} 1');
+    });
+  });
 });

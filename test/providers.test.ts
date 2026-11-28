@@ -285,6 +285,41 @@ describe("cached and thinking tokens", () => {
   });
 });
 
+describe("streams cut off before their usage", () => {
+  test("Anthropic reports no usage rather than a prompt-only count", async () => {
+    const gateway = gatewayFor(
+      ANTHROPIC_PROVIDER,
+      "anthropic/claude-test",
+      async () =>
+        new Response(
+          'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":9}}}\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    );
+    const stream = await (
+      await gateway.fetch(completionRequest({ stream: true, stream_options: { include_usage: true } }))
+    ).text();
+    expect(stream).not.toContain('"usage"');
+    expect(stream).toEndWith("data: [DONE]\n\n");
+  });
+
+  test("Gemini reports no usage for a stream that never finished", async () => {
+    const gateway = gatewayFor(
+      GEMINI_PROVIDER,
+      "gemini/gemini-test",
+      async () =>
+        new Response(
+          'data: {"candidates":[{"content":{"parts":[{"text":"Hi"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    );
+    const stream = await (
+      await gateway.fetch(completionRequest({ stream: true, stream_options: { include_usage: true } }))
+    ).text();
+    expect(stream).not.toContain('"usage"');
+  });
+});
+
 describe("Anthropic translation details", () => {
   test("maps tool_choice 'none' instead of dropping it", async () => {
     let upstreamBody: Record<string, unknown> | undefined;

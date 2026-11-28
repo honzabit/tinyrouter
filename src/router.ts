@@ -8,7 +8,13 @@ import type { ProviderAdapter } from "./providers/provider.ts";
 import { assertSupportedRequirements } from "./providers/requirements.ts";
 import { withStallTimeout } from "./sse.ts";
 import type { AttemptRecord, ChatCompletionRequest, ResolvedTarget, RoutedResponse } from "./types.ts";
-import { observeUsage, type TokenUsage } from "./usage.ts";
+import {
+  clientAskedForUsage,
+  observeUsage,
+  requestUsage,
+  type TokenUsage,
+  withoutUsageFrames,
+} from "./usage.ts";
 
 export type Fetch = (request: Request) => Promise<Response>;
 export type Wait = (ms: number, signal: AbortSignal) => Promise<void>;
@@ -17,6 +23,7 @@ export type Wait = (ms: number, signal: AbortSignal) => Promise<void>;
 // undefined when the target has no price or the body reported no usage:
 // unknown, which is not the same as free.
 export interface Charge {
+  target: ResolvedTarget;
   usage: TokenUsage | undefined;
   cost: number | undefined;
 }
@@ -278,6 +285,15 @@ export class Router {
         filteredByProvider.set(target.providerId, filtered);
       }
       const redacted = filtered.redactions > 0 ? { redactions: filtered.redactions } : {};
+      // What goes upstream asks for usage on a stream, unless the operator
+      // said this server cannot take the field. The adapters translate it,
+      // so for Anthropic and Gemini it only decides whether they emit the
+      // usage frame.
+      const providerConfig = this.config.providers[target.providerId];
+      const sent =
+        providerConfig?.type === "openai-compatible" && providerConfig.stream_usage === "forward"
+          ? filtered.input
+          : requestUsage(filtered.input);
 
       let unsupported: GatewayError | undefined;
       for (let retry = 0; retry <= this.config.routing.retries; retry += 1) {
@@ -303,7 +319,7 @@ export class Router {
           let upstreamRequest: Request;
           try {
             assertSupportedRequirements(filtered.input, adapter.type);
-            upstreamRequest = adapter.createRequest(filtered.input, target.model, controller.signal);
+            upstreamRequest = adapter.createRequest(sent, target.model, controller.signal);
           } catch (caught) {
             // Content and output requirements follow the same rule: skip a
             // target whose adapter cannot preserve them, before any network
@@ -323,11 +339,7 @@ export class Router {
           const durationMs = Math.round(performance.now() - startedAt);
 
           if (upstreamResponse.ok) {
-            const normalized = await adapter.normalizeResponse(
-              upstreamResponse,
-              filtered.input,
-              target.model,
-            );
+            const normalized = await adapter.normalizeResponse(upstreamResponse, sent, target.model);
             clearTimeout(timer);
             const price = this.config.providers[target.providerId]?.prices[target.model];
             let charge: Charge | undefined;
@@ -356,7 +368,14 @@ export class Router {
                 const end = ended === "failed" && callerSignal.aborted && !stalled ? "cancelled" : ended;
                 // Whatever became of the body, the provider generated - and
                 // charged for - what it reported, so it is charged on.
+                // No usage is never priced as free. It is counted, so an
+                // operator can see how much went uncharged, and the charge
+                // says so.
+                if (usage === undefined) {
+                  this.metrics.usageMissing({ provider: target.providerId, model: target.model });
+                }
                 charge = {
+                  target,
                   usage,
                   cost: usage === undefined || price === undefined ? undefined : costMicros(usage, price),
                 };
@@ -412,7 +431,10 @@ export class Router {
             };
             if (filtered.input.stream === true) {
               succeeded();
-              return { response: served, target, attempts, redactions: filtered.redactions };
+              // Usage is watched for above, then taken back out for a client
+              // that never asked, so it sees what it would have without it.
+              const response = clientAskedForUsage(filtered.input) ? served : withoutUsageFrames(served);
+              return { response, target, attempts, redactions: filtered.redactions };
             }
             // A completion is read in full before anything is sent, so its
             // cost is known in time for a header, and a body that stalls or

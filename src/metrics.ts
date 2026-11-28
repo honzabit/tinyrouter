@@ -36,6 +36,7 @@ export class Metrics {
   #tokens = new Map<string, number>();
   #bodies = new Map<string, number>();
   #cost = new Map<string, number>();
+  #usageMissing = new Map<string, number>();
   #inFlight = 0;
   #overflow = 0;
 
@@ -81,6 +82,12 @@ export class Metrics {
   cost(labels: { provider: string; model: string }, micros: number): void {
     if (!Number.isInteger(micros) || micros <= 0) return;
     this.#add(this.#cost, labels.provider, labels.model, "", micros, "");
+  }
+
+  // A body that ended with no usage reported - cut off by the provider, or
+  // left by the client before the usage frame - so its cost is unknown.
+  usageMissing(labels: { provider: string; model: string }): void {
+    this.#add(this.#usageMissing, labels.provider, labels.model, "", 1, "");
   }
 
   responseBody(labels: BodyLabels): void {
@@ -141,6 +148,17 @@ export class Metrics {
       const [provider = "", model = ""] = key.split("\u0000");
       lines.push(
         `tinyrouter_cost_microdollars_total{provider="${escapeLabel(provider)}",model="${escapeLabel(model)}"} ${value}`,
+      );
+    }
+
+    lines.push(
+      "# HELP tinyrouter_usage_missing_total Response bodies that ended with no usage reported, so their cost is unknown.",
+      "# TYPE tinyrouter_usage_missing_total counter",
+    );
+    for (const [key, value] of [...this.#usageMissing].sort(([a], [b]) => a.localeCompare(b))) {
+      const [provider = "", model = ""] = key.split("\u0000");
+      lines.push(
+        `tinyrouter_usage_missing_total{provider="${escapeLabel(provider)}",model="${escapeLabel(model)}"} ${value}`,
       );
     }
 

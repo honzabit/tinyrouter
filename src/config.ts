@@ -72,6 +72,11 @@ const providerSchema = z.discriminatedUnion("type", [
     ...commonProviderFields,
     api_key: z.string().min(1).optional(),
     base_url: z.url(),
+    // Streams are sent upstream asking for usage, so they can be priced. A
+    // server that rejects stream_options outright can be told to receive
+    // only what the client sent; its streams then count as usage_missing
+    // unless the client asked, or the server reports usage unasked.
+    stream_usage: z.enum(["request", "forward"]).default("request"),
   }),
   z.strictObject({
     type: z.literal("anthropic"),
