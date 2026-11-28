@@ -1,9 +1,8 @@
 import type { Price } from "./config.ts";
 import type { TokenUsage } from "./usage.ts";
 
-// The cost of one answer in integer micro-dollars, from the usage the provider
-// reported and nothing else: no estimate from the prompt, no guess for a body
-// that ended without usage. A price in dollars per million tokens is exactly
+// The cost of one answer in integer micro-dollars, from its usage: the
+// provider's, or for a stream cut short of it, the router's estimate. A price in dollars per million tokens is exactly
 // micro-dollars per token, so the arithmetic is one multiplication per kind.
 //
 // Cached tokens are part of the prompt count (OpenAI's convention, which the

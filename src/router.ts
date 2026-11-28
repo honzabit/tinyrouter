@@ -2,6 +2,7 @@ import { CircuitBreaker } from "./breaker.ts";
 import type { TinyRouterConfig } from "./config.ts";
 import { costMicros } from "./cost.ts";
 import { clientClosedRequest, GatewayError } from "./errors.ts";
+import { bytesToTokens, estimatePromptTokens } from "./estimate.ts";
 import { createFilterChain, filtersForProvider } from "./filters.ts";
 import type { Metrics } from "./metrics.ts";
 import type { ProviderAdapter } from "./providers/provider.ts";
@@ -10,6 +11,8 @@ import { withStallTimeout } from "./sse.ts";
 import type { AttemptRecord, ChatCompletionRequest, ResolvedTarget, RoutedResponse } from "./types.ts";
 import {
   clientAskedForUsage,
+  DEFAULT_DRAIN,
+  type DrainBounds,
   observeUsage,
   requestUsage,
   type TokenUsage,
@@ -20,11 +23,17 @@ export type Fetch = (request: Request) => Promise<Response>;
 export type Wait = (ms: number, signal: AbortSignal) => Promise<void>;
 
 // What one served answer came to, settled once its body has ended. cost is
-// undefined when the target has no price or the body reported no usage:
-// unknown, which is not the same as free.
+// undefined when the target has no price, or when the body reported no usage
+// and there was nothing to estimate from: unknown, which is not the same as
+// free.
 export interface Charge {
   target: ResolvedTarget;
+  // As the provider reported it.
   usage: TokenUsage | undefined;
+  // Set only when usage is not: a stream that ended before its usage frame,
+  // having passed some generated text, is charged what that text and the
+  // prompt are guessed to have cost.
+  estimate?: TokenUsage;
   cost: number | undefined;
 }
 
@@ -158,6 +167,7 @@ export class Router {
     private readonly fetchFn: Fetch = fetch,
     private readonly waitFn: Wait = abortableSleep,
     breaker: CircuitBreaker = new CircuitBreaker(config.routing.circuit_breaker),
+    private readonly drain: DrainBounds = DEFAULT_DRAIN,
   ) {
     this.filterChains = new Map(
       [...adapters.keys()].map((id) => [id, createFilterChain(filtersForProvider(config.filters, id))]),
@@ -310,6 +320,7 @@ export class Router {
         }
         filteredByProvider.set(target.providerId, filtered);
       }
+      const prompt = filtered.input;
       const redacted = filtered.redactions > 0 ? { redactions: filtered.redactions } : {};
       // What goes upstream asks for usage on a stream, unless the operator
       // said this server cannot take the field. The adapters translate it,
@@ -329,9 +340,24 @@ export class Router {
         const hasFallback = targetIndex < ordered.length - 1;
         let timedOut = false;
         const controller = new AbortController();
+        // Once the provider has accepted the request it generates the answer,
+        // and bills it, whether or not the client stays. Leaving no longer
+        // aborts it then: its body is read on, within the drain bounds, so
+        // what it cost is seen and charged.
+        let accepted = false;
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        const onCallerAbort = () => {
+          if (!accepted) {
+            controller.abort(callerSignal.reason);
+            return;
+          }
+          drainTimer = setTimeout(
+            () => controller.abort(new Error("Stopped reading an answer the client left.")),
+            this.drain.ms,
+          );
+        };
         if (callerSignal.aborted) controller.abort(callerSignal.reason);
-        else
-          callerSignal.addEventListener("abort", () => controller.abort(callerSignal.reason), { once: true });
+        else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
         const timer = setTimeout(() => {
           timedOut = true;
           controller.abort(new Error(`Provider response timeout after ${adapter.timeoutMs}ms.`));
@@ -365,6 +391,7 @@ export class Router {
           const durationMs = Math.round(performance.now() - startedAt);
 
           if (upstreamResponse.ok) {
+            accepted = true;
             const normalized = await adapter.normalizeResponse(upstreamResponse, sent, target.model);
             clearTimeout(timer);
             const price = this.config.providers[target.providerId]?.prices[target.model];
@@ -387,7 +414,8 @@ export class Router {
                   usage.completion,
                 );
               },
-              (ended, usage) => {
+              (ended, usage, seen) => {
+                clearTimeout(drainTimer);
                 // A client that leaves while a completion is being read aborts
                 // the upstream body, which surfaces as a failed read. That is
                 // the client's doing, not the provider's.
@@ -400,11 +428,30 @@ export class Router {
                 if (usage === undefined) {
                   this.metrics.usageMissing({ provider: target.providerId, model: target.model });
                 }
+                // A stream that stopped short of its usage frame still
+                // generated what it passed, and the provider bills that and
+                // the prompt. Charged as an estimate, and counted as one,
+                // rather than as nothing - which is also what a caller
+                // leaving just before the end would otherwise be charged.
+                const cut = end !== "completed" || stalled;
+                const estimate =
+                  usage === undefined && cut && seen.completionBytes > 0
+                    ? {
+                        prompt: estimatePromptTokens(prompt),
+                        cached: 0,
+                        completion: bytesToTokens(seen.completionBytes),
+                      }
+                    : undefined;
+                const billed = usage ?? estimate;
                 charge = {
                   target,
                   usage,
-                  cost: usage === undefined || price === undefined ? undefined : costMicros(usage, price),
+                  ...(estimate === undefined ? {} : { estimate }),
+                  cost: billed === undefined || price === undefined ? undefined : costMicros(billed, price),
                 };
+                if (estimate !== undefined) {
+                  this.metrics.usageEstimated({ provider: target.providerId, model: target.model });
+                }
                 if (charge.cost !== undefined) {
                   this.metrics.cost({ provider: target.providerId, model: target.model }, charge.cost);
                 }
@@ -439,6 +486,7 @@ export class Router {
                 // absolve itself every time and never be demoted.
                 if (!blamed.has(target.providerId)) this.breaker.recordSuccess(target.providerId);
               },
+              this.drain,
             );
             const succeeded = () => {
               attempts.push({
