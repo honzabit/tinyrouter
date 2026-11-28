@@ -47,6 +47,10 @@ const priceSchema = z.strictObject({
   input: dollarsPerMillion,
   cached_input: dollarsPerMillion.optional(),
   output: dollarsPerMillion,
+  // The most output the model can produce in one answer. A caller with a
+  // budget has each call's worst case held against it while the call runs,
+  // and a request that sets no max_tokens has no other bound on its output.
+  max_output_tokens: z.number().int().positive().optional(),
 });
 
 const commonProviderFields = {

@@ -18,7 +18,7 @@ It is intended to feel like **Caddy for LLM APIs**: one process, one configurati
 - Emits structured logs without prompts or completions
 - Exposes health, readiness, and dependency-free Prometheus metrics
 - Prices each answer from the usage the provider reported, and asks every stream for its usage so none goes uncounted
-- Charges each answer to its caller, including callers named by a trusted front such as a proxy, and refuses a caller whose budget is spent before anything goes upstream
+- Charges each answer to its caller, including callers named by a trusted front such as a proxy, and reserves each call's worst case against its caller's budget, refusing a call that does not fit before anything goes upstream
 - Serves an optional admin API, behind its own key, for reading each caller's spend and setting its budget
 - Runs from TypeScript with Bun or compiles into a standalone executable
 

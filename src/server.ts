@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { identifier, keySecret, type TinyRouterConfig } from "./config.ts";
 import { clientClosedRequest, errorResponse, GatewayError, unknownErrorResponse } from "./errors.ts";
-import { type CallerSpend, Ledger } from "./ledger.ts";
+import { type CallerSpend, Ledger, type Reservation } from "./ledger.ts";
 import type { Logger } from "./logger.ts";
 import { jsonLogger } from "./logger.ts";
 import { Metrics } from "./metrics.ts";
@@ -587,13 +587,14 @@ export function createGateway(
     // The caller a front named, or else the key's own name. A gateway with
     // one key or none has nobody to charge, only metrics to count in.
     const account = caller?.caller ?? caller?.client;
+    let reservation: Reservation | undefined;
     try {
       // Refused before the body is even read, let alone sent upstream. A call
       // already running is not stopped by this; what it costs is still owed.
       if (account !== undefined && !ledger.allows(account, config.server.require_budget)) {
         throw new GatewayError({
           message: ledger.hasBudget(account)
-            ? "This caller's budget is exhausted."
+            ? "This caller's budget is exhausted, or held by its calls in flight."
             : "This caller has no budget set, and this gateway requires one.",
           status: 402,
           type: "insufficient_quota",
@@ -614,11 +615,31 @@ export function createGateway(
       }
       const input = parsed.data;
       metricModel = input.model;
+      // The call's worst case is held against the budget while it runs, so
+      // calls started together cannot each spend what is left. It is settled
+      // to what the call cost when its body ends, or released if it fails.
+      if (account !== undefined && ledger.hasBudget(account)) {
+        const worst = router.worstCaseMicros(input);
+        const held = ledger.reserve(account, worst);
+        if (!held.ok) {
+          throw new GatewayError({
+            message:
+              worst === undefined
+                ? "This caller's budget is held by its calls in flight, and this call sets no max_tokens to bound what it could cost."
+                : `This call could cost up to ${worst} micro-dollars, and this caller has ${held.left} left that its calls in flight do not hold. A lower max_tokens may fit.`,
+            status: 402,
+            type: "insufficient_quota",
+            code: "budget_exhausted",
+          });
+        }
+        reservation = held.reservation;
+      }
       const result = await router.route(
         input,
         request.signal,
         (charge) => {
-          if (account !== undefined && charge.cost !== undefined) ledger.charge(account, charge.cost);
+          if (reservation !== undefined) reservation.settle(charge.cost);
+          else if (account !== undefined && charge.cost !== undefined) ledger.charge(account, charge.cost);
           // Whoever bills from the ledger needs to know what it could not
           // charge, or charged only a guess at, and for whom; the metrics
           // alone cannot say who.
@@ -673,6 +694,9 @@ export function createGateway(
       });
       return result.response;
     } catch (error) {
+      // Nothing was served, so there is nothing to charge. A served answer
+      // settles its own reservation when its body ends.
+      reservation?.settle(undefined);
       if (error instanceof GatewayError) {
         metricStatus = String(error.status);
         logger.log({

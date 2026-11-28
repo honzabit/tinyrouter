@@ -111,10 +111,10 @@ providers:
     type: openai
     api_key: ${OPENAI_API_KEY}
     prices:
-      gpt-5-mini: { input: 0.25, cached_input: 0.025, output: 2 }
+      gpt-5-mini: { input: 0.25, cached_input: 0.025, output: 2, max_output_tokens: 128000 }
 ```
 
-Each key is the model half of a target, so a price belongs to exactly one `provider/model` pair. `cached_input` is optional; without it, cached prompt tokens are charged at `input`, which is right for a provider that does not discount them. TinyRouter keeps no price list of its own — providers change prices, and a stale built-in one would be wrong without saying so.
+Each key is the model half of a target, so a price belongs to exactly one `provider/model` pair. `cached_input` is optional; without it, cached prompt tokens are charged at `input`, which is right for a provider that does not discount them. `max_output_tokens` is optional too. It is the most output the model can produce in one answer, and it bounds what a call that sets no `max_tokens` is reserved against a [budget](operations.md#admin-api). Set it to the model's real limit: a lower figure under-reserves, because TinyRouter does not send it upstream. TinyRouter keeps no price list of its own — providers change prices, and a stale built-in one would be wrong without saying so.
 
 An answer's cost is worked out from the usage the provider reported. The one exception is a stream that stopped before its usage frame after passing some text, which is charged an estimate (see [Operations](operations.md#usage-and-cost)). A price per million tokens is exactly micro-dollars per token, so cost is `uncached prompt × input + cached prompt × cached_input + completion × output`, rounded once to whole micro-dollars. Cached tokens are those in OpenAI's `prompt_tokens_details.cached_tokens` (or DeepSeek's `prompt_cache_hit_tokens`); the Anthropic and Gemini adapters report theirs the same way. For Anthropic that means `prompt_tokens` counts the whole prompt, cache reads and writes included, with cache reads as the cached part; cache writes are charged at `input`, which is below what Anthropic charges for them. Gemini's thinking tokens are counted as completion tokens, as Gemini bills them.
 
