@@ -72,14 +72,35 @@ This is a bounded compatibility contract, not complete API equivalence or respon
 
 | Type | Request behavior | Response behavior |
 | --- | --- | --- |
-| `openai` | OpenAI Chat Completions passthrough | Passthrough |
-| `openai-compatible` | Configurable OpenAI-shaped endpoint | Passthrough |
-| `anthropic` | Translates messages, tools, common generation options, and reasoning effort | Normalizes JSON and SSE |
-| `gemini` | Translates messages, tools, common options, reasoning effort, and non-strict JSON response format | Normalizes JSON and SSE |
+| `openai` | OpenAI Chat Completions and Responses passthrough | Passthrough |
+| `openai-compatible` | Configurable OpenAI-shaped endpoint, Chat Completions and Responses | Passthrough |
+| `anthropic` | Translates messages, tools, common generation options, and reasoning effort; Chat Completions only | Normalizes JSON and SSE |
+| `gemini` | Translates messages, tools, common options, reasoning effort, and non-strict JSON response format; Chat Completions only | Normalizes JSON and SSE |
 
 The generic OpenAI-compatible adapter passes unknown request fields through unchanged. Native adapters intentionally support a smaller common subset; provider-specific features that have no safe cross-provider representation are not silently invented. The protected requirements above are checked explicitly before translation.
 
 Images are translated for both native adapters: Anthropic accepts http(s) URLs and base64 `data:` URIs, Gemini accepts base64 `data:` URIs. Content parts that have no representation for the selected provider cause that target to be skipped rather than silently dropped, so clients never talk to a silently blind model.
+
+## Responses API
+
+`POST /v1/responses` takes OpenAI's Responses API, which Codex requires (`wire_api = "responses"`). It is routed like a chat completion: the same aliases, retries, fallbacks, filters, prices, budgets and charges. Only `openai` and `openai-compatible` targets can serve it. The request goes to the provider's own `/responses`, unchanged except for `model`, and the answer comes back unchanged, streamed or not. `anthropic` and `gemini` targets are skipped like a target that cannot represent the request, and a route with none answers `400 unsupported_endpoint`. TinyRouter does not translate between the Responses API and chat completions. An `openai-compatible` server that has no `/responses` answers `404`, which ends routing like any other client error.
+
+TinyRouter checks only `model`, `input` (a string or a list of items), and `stream`, `instructions`, `max_output_tokens` and `tools` when present. Filters apply to `instructions`, a string `input`, and in input items, text parts, string `content`, function-call `arguments` and `output`. Usage comes from the `usage` the provider reports, in the body or in a stream's `response.completed` event, with `input_tokens_details.cached_tokens` as the cached part. Responses streams always report it, so nothing is added to the request. A caller's reserve uses `max_output_tokens` where a chat completion uses `max_tokens` ([budgets](operations.md#admin-api)).
+
+`previous_response_id` refers to a response stored at one provider. On a route with several targets, a fallback sends it to a provider that never stored it. Clients that send the whole conversation each turn with `store: false`, as Codex does, are not affected.
+
+A Codex provider entry for TinyRouter:
+
+```toml
+model = "local"
+model_provider = "tinyrouter"
+
+[model_providers.tinyrouter]
+name = "TinyRouter"
+base_url = "http://127.0.0.1:8080/v1"
+env_key = "TINYROUTER_API_KEY"
+wire_api = "responses"
+```
 
 ## Anthropic provider options
 

@@ -1,4 +1,4 @@
-import type { ChatCompletionRequest } from "./types.ts";
+import type { ChatCompletionRequest, ResponsesRequest } from "./types.ts";
 
 // Token counts guessed from text, for the one case where a provider never
 // reports them: a stream that ended before its usage frame. A tokenizer per
@@ -47,6 +47,37 @@ export function estimatePromptTokens(input: ChatCompletionRequest): number {
     tokens += MESSAGE_OVERHEAD_TOKENS + contentTokens(message.content);
     if (message.tool_calls !== undefined) tokens += textTokens(JSON.stringify(message.tool_calls));
   }
+  if (input.tools !== undefined) tokens += textTokens(JSON.stringify(input.tools));
+  return tokens;
+}
+
+// Parts of a Responses input item that are not text, guessed at the flat
+// figure rather than counted by their bytes.
+const NON_TEXT_TYPES = new Set(["input_image", "input_file", "input_audio", "image_url", "image"]);
+
+function itemTokens(item: unknown): number {
+  if (typeof item === "string") return textTokens(item);
+  if (item === null || typeof item !== "object") return 0;
+  if (Array.isArray(item)) return item.reduce((sum: number, part) => sum + itemTokens(part), 0);
+  const record = item as Record<string, unknown>;
+  if (typeof record.type === "string" && NON_TEXT_TYPES.has(record.type)) return NON_TEXT_PART_TOKENS;
+  let tokens = 0;
+  for (const [key, value] of Object.entries(record)) {
+    // Encrypted reasoning carried between turns is sent back as input, and
+    // is billed as the reasoning it stands for, not as its ciphertext; its
+    // length is the best guess there is.
+    if (key === "type" || key === "id" || key === "call_id" || key === "role" || key === "status") continue;
+    tokens += itemTokens(value);
+  }
+  return tokens;
+}
+
+// A Responses request's prompt: its instructions, its input text or items,
+// and its tools.
+export function estimateResponsesPromptTokens(input: ResponsesRequest): number {
+  let tokens = typeof input.instructions === "string" ? textTokens(input.instructions) : 0;
+  if (typeof input.input === "string") tokens += MESSAGE_OVERHEAD_TOKENS + textTokens(input.input);
+  else for (const item of input.input) tokens += MESSAGE_OVERHEAD_TOKENS + itemTokens(item);
   if (input.tools !== undefined) tokens += textTokens(JSON.stringify(input.tools));
   return tokens;
 }

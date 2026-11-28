@@ -4,6 +4,10 @@ Notable changes per release. Versions follow semantic versioning with the 0.x ca
 
 ## Unreleased
 
+### Added
+
+- `POST /v1/responses`, OpenAI's Responses API, which Codex now requires (`wire_api = "responses"`). It is served by `openai` and `openai-compatible` targets, passed to the provider's own `/responses` with only `model` replaced, and returned unchanged, streamed or not. Routing, retries, fallbacks, filters, prices, budgets (reserving `max_output_tokens`) and charges all apply. Usage is read from `input_tokens` and `output_tokens`, in the body or the stream's `response.completed` event. `anthropic` and `gemini` targets are skipped for it, and a route with only those answers `400 unsupported_endpoint`. See the [Routing contract](docs/routing.md#responses-api), which includes a Codex provider entry.
+
 ### Changed
 
 - Calls started together can no longer all pass a caller's budget ([#17](https://github.com/honzabit/tinyrouter/issues/17)). Each call of a caller with a budget reserves its worst case when it starts: its estimated prompt at the input price, plus its output limit at the output price, on the most expensive priced target of its route. The reserve is settled to the real cost when the call's body ends, or released if the call fails. A call whose worst case does not fit in what is left is refused with `402 budget_exhausted`, and the message says what it could cost and what is left. The output limit is the request's `max_completion_tokens` or `max_tokens`, else the new optional `max_output_tokens` in a model's price, else an Anthropic provider's `default_max_tokens`. A request with none of these reserves all the caller has left, so it runs alone, and the caller's other calls are refused until it ends. `GET /admin/callers`, `PUT` and `GET /v1/budget` now also return `reserved_microdollars`. `budget_left_microdollars` is unchanged and does not include it. Against a mock provider, 8 calls at once with $0.0005 left now admit 2 and leave +88 µ$; in the #17 trial on 0.11.0, all 8 were admitted and the budget ended at -$0.0012.

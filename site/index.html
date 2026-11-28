@@ -567,7 +567,8 @@ export ANTHROPIC_API_KEY=sk-ant-...</code></pre>
       <h2 id="providers">Providers</h2>
       <p>
         Clients always see one shape, OpenAI's <code>/v1/chat/completions</code> and
-        <code>/v1/models</code>, streaming or not. Behind it:
+        <code>/v1/models</code>, streaming or not. <code>/v1/responses</code>, which Codex needs, goes
+        through unchanged to OpenAI and OpenAI-compatible providers. Behind it:
       </p>
       <table>
         <thead>

@@ -5,6 +5,7 @@
 | Endpoint | Authentication | Purpose |
 | --- | --- | --- |
 | `POST /v1/chat/completions` | Configured bearer token | Inference |
+| `POST /v1/responses` | Configured bearer token | Inference, OpenAI Responses API ([routing](routing.md#responses-api)) |
 | `GET /v1/models` | Configured bearer token | Routes and referenced targets |
 | `GET /v1/budget` | Configured bearer token | The caller's own budget left and spend |
 | `GET /healthz` | None | Process health |
