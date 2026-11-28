@@ -2,13 +2,19 @@ import { CircuitBreaker } from "./breaker.ts";
 import type { TinyRouterConfig } from "./config.ts";
 import { costMicros } from "./cost.ts";
 import { clientClosedRequest, GatewayError } from "./errors.ts";
-import { bytesToTokens, estimatePromptTokens } from "./estimate.ts";
-import { createFilterChain, filtersForProvider } from "./filters.ts";
+import { bytesToTokens, estimatePromptTokens, estimateResponsesPromptTokens } from "./estimate.ts";
+import { createRouteFilterChain, filtersForProvider } from "./filters.ts";
 import type { Metrics } from "./metrics.ts";
-import type { ProviderAdapter } from "./providers/provider.ts";
+import { type ProviderAdapter, unsupportedEndpoint } from "./providers/provider.ts";
 import { assertSupportedRequirements } from "./providers/requirements.ts";
 import { withStallTimeout } from "./sse.ts";
-import type { AttemptRecord, ChatCompletionRequest, ResolvedTarget, RoutedResponse } from "./types.ts";
+import type {
+  AttemptRecord,
+  ChatCompletionRequest,
+  ResolvedTarget,
+  RoutedResponse,
+  RouteRequest,
+} from "./types.ts";
 import {
   clientAskedForUsage,
   DEFAULT_DRAIN,
@@ -154,10 +160,16 @@ function failureWithAttempts(error: GatewayError, attempts: AttemptRecord[]): Ga
   });
 }
 
+function promptEstimate(request: RouteRequest): number {
+  return request.endpoint === "chat"
+    ? estimatePromptTokens(request.body)
+    : estimateResponsesPromptTokens(request.body);
+}
+
 export class Router {
   // Filters are scoped per provider, so each provider gets its own chain,
   // compiled once at construction.
-  private readonly filterChains: Map<string, ReturnType<typeof createFilterChain>>;
+  private readonly filterChains: Map<string, ReturnType<typeof createRouteFilterChain>>;
   private readonly breaker: CircuitBreaker;
 
   constructor(
@@ -170,7 +182,7 @@ export class Router {
     private readonly drain: DrainBounds = DEFAULT_DRAIN,
   ) {
     this.filterChains = new Map(
-      [...adapters.keys()].map((id) => [id, createFilterChain(filtersForProvider(config.filters, id))]),
+      [...adapters.keys()].map((id) => [id, createRouteFilterChain(filtersForProvider(config.filters, id))]),
     );
     this.breaker = breaker;
   }
@@ -219,13 +231,20 @@ export class Router {
   // then bounds what it could cost. Unpriced targets are left out: a caller
   // with a budget is never routed to them.
   worstCaseMicros(input: ChatCompletionRequest): number | undefined {
+    return this.worstCase({ endpoint: "chat", body: input });
+  }
+
+  worstCase(request: RouteRequest): number | undefined {
+    const input = request.body;
     const requested =
-      typeof input.max_completion_tokens === "number"
-        ? input.max_completion_tokens
-        : typeof input.max_tokens === "number"
-          ? input.max_tokens
-          : undefined;
-    const prompt = estimatePromptTokens(input);
+      request.endpoint === "responses"
+        ? (request.body.max_output_tokens ?? undefined)
+        : typeof request.body.max_completion_tokens === "number"
+          ? request.body.max_completion_tokens
+          : typeof request.body.max_tokens === "number"
+            ? request.body.max_tokens
+            : undefined;
+    const prompt = promptEstimate(request);
     let worst = 0;
     for (const target of this.resolve(input.model)) {
       const provider = this.config.providers[target.providerId];
@@ -253,7 +272,7 @@ export class Router {
     return [...aliases, ...targets].sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  async route(
+  route(
     input: ChatCompletionRequest,
     callerSignal: AbortSignal,
     // Called exactly once for the answer that is served, when its body ends -
@@ -263,9 +282,21 @@ export class Router {
     // price: anything else would be spend the budget never sees.
     options: { requirePrice?: boolean } = {},
   ): Promise<RoutedResponse> {
-    const targets = this.resolve(input.model);
+    return this.serve({ endpoint: "chat", body: input }, callerSignal, onCharge, options);
+  }
+
+  // Either endpoint. A Responses request gets the same routing as a chat
+  // completion - retries, fallbacks, filters, budgets and charges - and only
+  // targets whose adapter speaks the Responses API are tried for it.
+  async serve(
+    request: RouteRequest,
+    callerSignal: AbortSignal,
+    onCharge?: (charge: Charge) => void,
+    options: { requirePrice?: boolean } = {},
+  ): Promise<RoutedResponse> {
+    const targets = this.resolve(request.body.model);
     const attempts: AttemptRecord[] = [];
-    const filteredByProvider = new Map<string, { input: ChatCompletionRequest; redactions: number }>();
+    const filteredByProvider = new Map<string, { request: RouteRequest; redactions: number }>();
     let lastError: GatewayError | undefined;
     let blockError: GatewayError | undefined;
     // An open circuit demotes a target to a last resort rather than removing
@@ -336,7 +367,7 @@ export class Router {
         }
         const filterStartedAt = performance.now();
         try {
-          filtered = chain(input);
+          filtered = chain(request);
         } catch (caught) {
           if (!(caught instanceof GatewayError)) throw caught;
           blockError = caught;
@@ -351,17 +382,20 @@ export class Router {
         }
         filteredByProvider.set(target.providerId, filtered);
       }
-      const prompt = filtered.input;
+      const prompt = filtered.request;
       const redacted = filtered.redactions > 0 ? { redactions: filtered.redactions } : {};
       // What goes upstream asks for usage on a stream, unless the operator
       // said this server cannot take the field. The adapters translate it,
       // so for Anthropic and Gemini it only decides whether they emit the
       // usage frame.
       const providerConfig = this.config.providers[target.providerId];
-      const sent =
-        providerConfig?.type === "openai-compatible" && providerConfig.stream_usage === "forward"
-          ? filtered.input
-          : requestUsage(filtered.input);
+      // A Responses stream always reports usage in its completed event.
+      const sent: RouteRequest =
+        prompt.endpoint === "responses" ||
+        (providerConfig?.type === "openai-compatible" && providerConfig.stream_usage === "forward")
+          ? prompt
+          : { endpoint: "chat", body: requestUsage(prompt.body) };
+      const stream = prompt.body.stream === true;
 
       let unsupported: GatewayError | undefined;
       for (let retry = 0; retry <= this.config.routing.retries; retry += 1) {
@@ -401,8 +435,13 @@ export class Router {
           if (callerSignal.aborted) throw clientClosedRequest();
           let upstreamRequest: Request;
           try {
-            assertSupportedRequirements(filtered.input, adapter.type);
-            upstreamRequest = adapter.createRequest(sent, target.model, controller.signal);
+            if (sent.endpoint === "chat") {
+              assertSupportedRequirements(sent.body, adapter.type);
+              upstreamRequest = adapter.createRequest(sent.body, target.model, controller.signal);
+            } else {
+              if (adapter.responses === undefined) throw unsupportedEndpoint(adapter.type, "/v1/responses");
+              upstreamRequest = adapter.responses.createRequest(sent.body, target.model, controller.signal);
+            }
           } catch (caught) {
             // Content and output requirements follow the same rule: skip a
             // target whose adapter cannot preserve them, before any network
@@ -410,7 +449,9 @@ export class Router {
             // Retrying the same translation would fail identically.
             if (
               !(caught instanceof GatewayError) ||
-              (caught.code !== "unsupported_content" && caught.code !== "unsupported_parameter")
+              (caught.code !== "unsupported_content" &&
+                caught.code !== "unsupported_parameter" &&
+                caught.code !== "unsupported_endpoint")
             ) {
               throw caught;
             }
@@ -423,7 +464,10 @@ export class Router {
 
           if (upstreamResponse.ok) {
             accepted = true;
-            const normalized = await adapter.normalizeResponse(upstreamResponse, sent, target.model);
+            const normalized =
+              sent.endpoint === "chat"
+                ? await adapter.normalizeResponse(upstreamResponse, sent.body, target.model)
+                : (adapter.responses?.normalizeResponse(upstreamResponse, sent.body) ?? upstreamResponse);
             clearTimeout(timer);
             const price = this.config.providers[target.providerId]?.prices[target.model];
             let charge: Charge | undefined;
@@ -468,7 +512,7 @@ export class Router {
                 const estimate =
                   usage === undefined && cut && seen.completionBytes > 0
                     ? {
-                        prompt: estimatePromptTokens(prompt),
+                        prompt: promptEstimate(prompt),
                         cached: 0,
                         completion: bytesToTokens(seen.completionBytes),
                       }
@@ -534,11 +578,14 @@ export class Router {
                 status: String(upstreamResponse.status),
               });
             };
-            if (filtered.input.stream === true) {
+            if (stream) {
               succeeded();
               // Usage is watched for above, then taken back out for a client
               // that never asked, so it sees what it would have without it.
-              const response = clientAskedForUsage(filtered.input) ? served : withoutUsageFrames(served);
+              const response =
+                prompt.endpoint === "responses" || clientAskedForUsage(prompt.body)
+                  ? served
+                  : withoutUsageFrames(served);
               return { response, target, attempts, redactions: filtered.redactions };
             }
             // A completion is read in full before anything is sent, so its

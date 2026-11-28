@@ -8,7 +8,7 @@ It is intended to feel like **Caddy for LLM APIs**: one process, one configurati
 
 ## What it does
 
-- Exposes `POST /v1/chat/completions`, `GET /v1/models`, and `GET /v1/budget`
+- Exposes `POST /v1/chat/completions`, `POST /v1/responses` (for OpenAI and OpenAI-compatible providers, such as Codex needs), `GET /v1/models`, and `GET /v1/budget`
 - Works with clients that can target an OpenAI-compatible base URL
 - Supports streaming and non-streaming responses
 - Supports OpenAI, Anthropic, Gemini, and generic OpenAI-compatible providers
@@ -166,7 +166,7 @@ The status page in [`ui/`](ui/README.md) is a single static HTML file that reads
 
 ## Deliberate omissions
 
-The first release does not implement the Responses API, embeddings, image generation, audio, persistent usage accounting, rate limits, caching, a web UI, or multi-user administration.
+TinyRouter does not translate the Responses API to Anthropic or Gemini, and does not implement embeddings, image generation, audio, persistent usage accounting, rate limits, caching, a web UI, or multi-user administration.
 
 Per-caller [prices, spend and budgets](docs/operations.md#admin-api) are kept in memory only, for a control plane of your own to read and set.
 

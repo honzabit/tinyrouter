@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { GatewayError } from "./errors.ts";
-import type { ChatCompletionRequest, ChatMessage, JsonObject } from "./types.ts";
+import type {
+  ChatCompletionRequest,
+  ChatMessage,
+  JsonObject,
+  ResponsesRequest,
+  RouteRequest,
+} from "./types.ts";
 
 // Deliberately small and high-precision: deterministic shapes only. Every
 // quantifier is bounded, and each pattern starts with either a literal prefix
@@ -201,6 +207,115 @@ function mapMessage(message: ChatMessage, map: (text: string) => string): ChatMe
   return changed ? next : message;
 }
 
+// The text of a Responses API input: the instructions, a string input, and
+// in input items, message text parts, function-call arguments and their
+// outputs. Images, files and anything else pass as they came, as image parts
+// do for chat.
+function mapResponseItem(item: unknown, map: (text: string) => string): unknown {
+  if (item === null || typeof item !== "object" || Array.isArray(item)) return item;
+  const record = item as JsonObject;
+  let next: JsonObject | undefined;
+  const set = (key: string, value: unknown) => {
+    next ??= { ...record };
+    next[key] = value;
+  };
+  if (typeof record.content === "string") {
+    const mapped = map(record.content);
+    if (mapped !== record.content) set("content", mapped);
+  } else if (Array.isArray(record.content)) {
+    let partChanged = false;
+    const parts = record.content.map((part) => {
+      if (part === null || typeof part !== "object") return part;
+      const text = (part as JsonObject).text;
+      if (typeof text !== "string") return part;
+      const mapped = map(text);
+      if (mapped === text) return part;
+      partChanged = true;
+      return { ...(part as JsonObject), text: mapped };
+    });
+    if (partChanged) set("content", parts);
+  }
+  if (typeof record.arguments === "string") {
+    const mapped = mapJsonText(record.arguments, map);
+    if (mapped !== record.arguments) set("arguments", mapped);
+  }
+  if (typeof record.output === "string") {
+    const mapped = map(record.output);
+    if (mapped !== record.output) set("output", mapped);
+  }
+  return next ?? item;
+}
+
+function mapResponses(input: ResponsesRequest, map: (text: string) => string): ResponsesRequest {
+  let next: ResponsesRequest | undefined;
+  if (typeof input.instructions === "string") {
+    const mapped = map(input.instructions);
+    if (mapped !== input.instructions) next = { ...input, instructions: mapped };
+  }
+  if (typeof input.input === "string") {
+    const mapped = map(input.input);
+    if (mapped !== input.input) next = { ...(next ?? input), input: mapped };
+  } else {
+    let changed = false;
+    const items = input.input.map((item) => {
+      const mapped = mapResponseItem(item, map);
+      if (mapped !== item) changed = true;
+      return mapped;
+    });
+    if (changed) next = { ...(next ?? input), input: items };
+  }
+  return next ?? input;
+}
+
+type Step = { rule: Rule; marker: string | undefined };
+
+// Folds every rule over a piece of text, counting redactions into `count`.
+function applySteps(steps: Step[], count: { redactions: number }): (text: string) => string {
+  return (text) => {
+    let result = text;
+    for (const { rule, marker } of steps) {
+      if (marker === undefined) {
+        if (rule.regex.test(result)) {
+          throw new GatewayError({
+            message: `Request blocked by content filter '${rule.name}'.`,
+            status: 400,
+            type: "invalid_request_error",
+            code: "blocked_by_filter",
+          });
+        }
+        continue;
+      }
+      result = result.replace(rule.regex, () => {
+        count.redactions += 1;
+        return marker;
+      });
+    }
+    return result;
+  };
+}
+
+function compileSteps(filters: FilterConfig[]): Step[] {
+  return filters.flatMap((filter) =>
+    compileRules(filter).map((rule) => ({
+      rule,
+      marker: filter.type === "block" ? undefined : (filter.replacement ?? `[redacted:${rule.name}]`),
+    })),
+  );
+}
+
+function filterChat(steps: Step[], input: ChatCompletionRequest) {
+  const count = { redactions: 0 };
+  const apply = applySteps(steps, count);
+  let changed = false;
+  const messages = input.messages.map((message) => {
+    const next = mapMessage(message, apply);
+    if (next === message) return message;
+    changed = true;
+    return next;
+  });
+  return { input: changed ? { ...input, messages } : input, redactions: count.redactions };
+}
+
 // Filters run in configured order, once per request per provider, in a single
 // pass over each message: every rule is folded over each piece of text, and a
 // message is rebuilt only if some rule actually changed it. Blocks name the
@@ -209,44 +324,24 @@ export function createFilterChain(
   filters: FilterConfig[],
 ): (input: ChatCompletionRequest) => { input: ChatCompletionRequest; redactions: number } {
   if (filters.length === 0) return (input) => ({ input, redactions: 0 });
-  const steps = filters.flatMap((filter) =>
-    compileRules(filter).map((rule) => ({
-      rule,
-      marker: filter.type === "block" ? undefined : (filter.replacement ?? `[redacted:${rule.name}]`),
-    })),
-  );
+  const steps = compileSteps(filters);
+  return (input) => filterChat(steps, input);
+}
 
-  return (input) => {
-    let redactions = 0;
-    const apply = (text: string): string => {
-      let result = text;
-      for (const { rule, marker } of steps) {
-        if (marker === undefined) {
-          if (rule.regex.test(result)) {
-            throw new GatewayError({
-              message: `Request blocked by content filter '${rule.name}'.`,
-              status: 400,
-              type: "invalid_request_error",
-              code: "blocked_by_filter",
-            });
-          }
-          continue;
-        }
-        result = result.replace(rule.regex, () => {
-          redactions += 1;
-          return marker;
-        });
-      }
-      return result;
-    };
-
-    let changed = false;
-    const messages = input.messages.map((message) => {
-      const next = mapMessage(message, apply);
-      if (next === message) return message;
-      changed = true;
-      return next;
-    });
-    return { input: changed ? { ...input, messages } : input, redactions };
+// The same rules for either endpoint, so a provider's filters hold whichever
+// API the request came in on.
+export function createRouteFilterChain(
+  filters: FilterConfig[],
+): (request: RouteRequest) => { request: RouteRequest; redactions: number } {
+  if (filters.length === 0) return (request) => ({ request, redactions: 0 });
+  const steps = compileSteps(filters);
+  return (request) => {
+    if (request.endpoint === "chat") {
+      const filtered = filterChat(steps, request.body);
+      return { request: { endpoint: "chat", body: filtered.input }, redactions: filtered.redactions };
+    }
+    const count = { redactions: 0 };
+    const body = mapResponses(request.body, applySteps(steps, count));
+    return { request: { endpoint: "responses", body }, redactions: count.redactions };
   };
 }

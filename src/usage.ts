@@ -44,12 +44,19 @@ function toUsage(value: unknown): TokenUsage | undefined {
     completion_tokens?: unknown;
     prompt_tokens_details?: unknown;
     prompt_cache_hit_tokens?: unknown;
+    input_tokens?: unknown;
+    output_tokens?: unknown;
+    input_tokens_details?: unknown;
   };
-  const prompt = tokenCount(record.prompt_tokens);
-  const completion = tokenCount(record.completion_tokens);
+  // The Responses API names the same counts input and output, with its
+  // cached tokens in input_tokens_details.
+  const responses = record.prompt_tokens === undefined && record.input_tokens !== undefined;
+  const prompt = tokenCount(responses ? record.input_tokens : record.prompt_tokens);
+  const completion = tokenCount(responses ? record.output_tokens : record.completion_tokens);
   if (prompt < 0 || completion < 0) return undefined;
   if (prompt === 0 && completion === 0) return undefined;
-  return { prompt, cached: Math.min(cachedCount(record), prompt), completion };
+  const cached = cachedCount(responses ? { prompt_tokens_details: record.input_tokens_details } : record);
+  return { prompt, cached: Math.min(cached, prompt), completion };
 }
 
 // Returns the index just past the object opening at `start`, or -1 when the
@@ -129,20 +136,26 @@ function addBytes(text: unknown, utf8: TextEncoder): number {
   return typeof text === "string" ? utf8.encode(text).byteLength : 0;
 }
 
-// The generated text in one SSE frame's data, as bytes. A frame that does
-// not parse, or is not a chat chunk, adds nothing.
+// The generated text in one SSE frame's data, as bytes: a chat chunk's
+// deltas, or a Responses API text, reasoning or arguments delta event. A
+// frame that does not parse, or is neither, adds nothing.
 function deltaBytes(frame: string, utf8: TextEncoder): number {
   const data = frame
     .split(/\r?\n/)
     .filter((line) => line.startsWith("data:"))
     .map((line) => line.slice(5).replace(/^ /, ""))
     .join("\n");
-  if (data === "" || data === "[DONE]" || !data.includes('"choices"')) return 0;
+  if (data === "" || data === "[DONE]" || !(data.includes('"choices"') || data.includes('"delta"'))) return 0;
   let parsed: unknown;
   try {
     parsed = JSON.parse(data);
   } catch {
     return 0;
+  }
+  const event = parsed as { type?: unknown; delta?: unknown } | null;
+  if (typeof event?.type === "string" && event.type.endsWith(".delta")) {
+    // Audio deltas are base64, whose bytes are not tokens of text.
+    return event.type.includes("audio") ? 0 : addBytes(event.delta, utf8);
   }
   const choices = (parsed as { choices?: unknown } | null)?.choices;
   if (!Array.isArray(choices)) return 0;

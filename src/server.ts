@@ -7,7 +7,7 @@ import { jsonLogger } from "./logger.ts";
 import { Metrics } from "./metrics.ts";
 import { createAdapters } from "./providers/index.ts";
 import { type Fetch, Router } from "./router.ts";
-import { chatRequestSchema } from "./types.ts";
+import { chatRequestSchema, type RouteRequest, responsesRequestSchema } from "./types.ts";
 import type { DrainBounds } from "./usage.ts";
 import { VERSION } from "./version.ts";
 
@@ -562,7 +562,15 @@ export function createGateway(
       );
     }
 
-    if (url.pathname !== "/v1/chat/completions" || request.method !== "POST") {
+    const endpoint =
+      request.method !== "POST"
+        ? undefined
+        : url.pathname === "/v1/chat/completions"
+          ? "chat"
+          : url.pathname === "/v1/responses"
+            ? "responses"
+            : undefined;
+    if (endpoint === undefined) {
       return withCors(
         errorResponse(
           new GatewayError({
@@ -602,7 +610,8 @@ export function createGateway(
         });
       }
       const raw = await readBody(request, config.server.max_body_bytes, config.server.body_timeout_ms);
-      const parsed = chatRequestSchema.safeParse(raw);
+      const parsed =
+        endpoint === "chat" ? chatRequestSchema.safeParse(raw) : responsesRequestSchema.safeParse(raw);
       if (!parsed.success) {
         throw new GatewayError({
           message: parsed.error.issues
@@ -613,20 +622,21 @@ export function createGateway(
           code: "invalid_request",
         });
       }
-      const input = parsed.data;
+      const routed = { endpoint, body: parsed.data } as RouteRequest;
+      const input = routed.body;
       metricModel = input.model;
       // The call's worst case is held against the budget while it runs, so
       // calls started together cannot each spend what is left. It is settled
       // to what the call cost when its body ends, or released if it fails.
       if (account !== undefined && ledger.hasBudget(account)) {
-        const worst = router.worstCaseMicros(input);
+        const worst = router.worstCase(routed);
         const held = ledger.reserve(account, worst);
         if (!held.ok) {
           throw new GatewayError({
             message:
               worst === undefined
-                ? "This caller's budget is held by its calls in flight, and this call sets no max_tokens to bound what it could cost."
-                : `This call could cost up to ${worst} micro-dollars, and this caller has ${held.left} left that its calls in flight do not hold. A lower max_tokens may fit.`,
+                ? `This caller's budget is held by its calls in flight, and this call sets no ${endpoint === "responses" ? "max_output_tokens" : "max_tokens"} to bound what it could cost.`
+                : `This call could cost up to ${worst} micro-dollars, and this caller has ${held.left} left that its calls in flight do not hold. A lower ${endpoint === "responses" ? "max_output_tokens" : "max_tokens"} may fit.`,
             status: 402,
             type: "insufficient_quota",
             code: "budget_exhausted",
@@ -634,8 +644,8 @@ export function createGateway(
         }
         reservation = held.reservation;
       }
-      const result = await router.route(
-        input,
+      const result = await router.serve(
+        routed,
         request.signal,
         (charge) => {
           if (reservation !== undefined) reservation.settle(charge.cost);
@@ -686,6 +696,7 @@ export function createGateway(
         model: result.target.model,
         status: result.response.status,
         stream: input.stream === true,
+        ...(endpoint === "responses" ? { endpoint: "responses" } : {}),
         duration_ms: Math.round(performance.now() - startedAt),
         attempts: result.attempts,
         ...callerFields(caller),

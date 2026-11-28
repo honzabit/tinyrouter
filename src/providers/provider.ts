@@ -1,7 +1,7 @@
 import type { JsonValue } from "type-fest";
 import type { ProviderConfig } from "../config.ts";
 import { GatewayError } from "../errors.ts";
-import type { ChatCompletionRequest } from "../types.ts";
+import type { ChatCompletionRequest, ResponsesRequest } from "../types.ts";
 
 export interface ProviderAdapter {
   readonly id: string;
@@ -10,6 +10,22 @@ export interface ProviderAdapter {
   createRequest(input: ChatCompletionRequest, model: string, signal: AbortSignal): Request;
   normalizeResponse(response: Response, input: ChatCompletionRequest, model: string): Promise<Response>;
   parseError(response: Response): Promise<GatewayError>;
+  // Present only on an adapter whose provider speaks the Responses API
+  // itself. The rest would need a translation TinyRouter does not have, so
+  // their targets are skipped for /v1/responses.
+  readonly responses?: {
+    createRequest(input: ResponsesRequest, model: string, signal: AbortSignal): Request;
+    normalizeResponse(response: Response, input: ResponsesRequest): Response;
+  };
+}
+
+export function unsupportedEndpoint(type: ProviderConfig["type"], endpoint: string): GatewayError {
+  return new GatewayError({
+    message: `The '${type}' adapter cannot serve ${endpoint}.`,
+    status: 400,
+    type: "invalid_request_error",
+    code: "unsupported_endpoint",
+  });
 }
 
 export function joinUrl(baseUrl: string, path: string): string {
