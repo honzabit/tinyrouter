@@ -11,6 +11,11 @@ server:
   # api_keys:
   #   alice: ${ALICE_KEY}
   #   ci: ${CI_KEY}
+  #   # A trusted front (a proxy that authenticates its own users) may name
+  #   # who each request is for in an x-tinyrouter-caller header.
+  #   front:
+  #     key: ${FRONT_KEY}
+  #     names_callers: true
   # /healthz, /readyz and /metrics are open by default, and disclose which
   # providers you use, how many tokens you spend, and which are failing right
   # now. Set this to put /readyz and /metrics behind api_key; /healthz stays

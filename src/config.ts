@@ -3,7 +3,7 @@ import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { filterSchema } from "./filters.ts";
 
-const identifier = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+export const identifier = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 // An origin is scheme://host[:port] and nothing else. Returns the canonical
 // form a browser would send in the Origin header - lowercased host, default
@@ -22,6 +22,18 @@ function toOrigin(value: string): string | undefined {
   if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
   if (url.pathname !== "/" || url.search !== "" || url.hash !== "") return undefined;
   return url.origin;
+}
+
+// A named key is its secret, or the secret with a flag saying the key belongs
+// to a trusted front - a proxy that authenticates its own users and passes
+// along who each request is for. The short form stays the common case.
+const namedKeySchema = z.union([
+  z.string().min(1),
+  z.strictObject({ key: z.string().min(1), names_callers: z.boolean().default(false) }),
+]);
+
+export function keySecret(value: z.infer<typeof namedKeySchema>): string {
+  return typeof value === "string" ? value : value.key;
 }
 
 const commonProviderFields = {
@@ -75,9 +87,9 @@ const rawConfigSchema = z.strictObject({
       port: z.number().int().min(1).max(65_535).default(8080),
       api_key: z.string().min(1).optional(),
       // Named callers, so one can be revoked by deleting a line rather than by
-      // rotating a secret everybody shares. Not accounts: there is no state
-      // here, no budget, and no per-caller routing - just who may call.
-      api_keys: z.record(z.string().regex(identifier), z.string().min(1)).optional(),
+      // rotating a secret everybody shares. No per-caller routing - just who
+      // may call, and who a trusted front says each request is for.
+      api_keys: z.record(z.string().regex(identifier), namedKeySchema).optional(),
       max_body_bytes: z
         .number()
         .int()
@@ -119,7 +131,7 @@ const rawConfigSchema = z.strictObject({
     .refine(
       (server) =>
         server.api_keys === undefined ||
-        new Set(Object.values(server.api_keys)).size === Object.keys(server.api_keys).length,
+        new Set(Object.values(server.api_keys).map(keySecret)).size === Object.keys(server.api_keys).length,
       "server.api_keys must not reuse one secret across names",
     )
     // An empty set reads as naming who may call while naming nobody.
@@ -304,7 +316,10 @@ export function redactConfig(config: TinyRouterConfig): unknown {
         : {
             // Names are useful in a dump; the secrets behind them are not.
             api_keys: Object.fromEntries(
-              Object.keys(config.server.api_keys).map((name) => [name, "[redacted]"]),
+              Object.entries(config.server.api_keys).map(([name, value]) => [
+                name,
+                typeof value === "string" ? "[redacted]" : { ...value, key: "[redacted]" },
+              ]),
             ),
           }),
     },

@@ -455,4 +455,38 @@ providers:
     expect(dumped).toContain("alice");
     expect(dumped).toContain("ci");
   });
+
+  test("marks a named key as a trusted front that names its callers", () => {
+    const config = parseConfig(`
+server:
+  api_keys:
+    front:
+      key: front-secret
+      names_callers: true
+    alice: alice-secret
+providers:
+  mock:
+    type: openai-compatible
+    base_url: https://mock.test/v1
+`);
+    expect(config.server.api_keys?.front).toEqual({ key: "front-secret", names_callers: true });
+    expect(config.server.api_keys?.alice).toBe("alice-secret");
+    const dumped = JSON.stringify(redactConfig(config));
+    expect(dumped).not.toContain("front-secret");
+    expect(dumped).toContain("names_callers");
+
+    // The long form is still one secret per name.
+    expect(() =>
+      parseConfig(`
+server:
+  api_keys:
+    front: { key: same, names_callers: true }
+    alice: same
+providers:
+  mock:
+    type: openai-compatible
+    base_url: https://mock.test/v1
+`),
+    ).toThrow(ConfigError);
+  });
 });
