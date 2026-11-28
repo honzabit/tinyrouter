@@ -1264,11 +1264,13 @@ routes:
       return new Response(body, { headers: { "content-type": "application/json" } });
     });
 
-    const result = await router.route(input, new AbortController().signal);
-    // The body must end rather than hang; it is truncated, which the client
-    // sees as invalid JSON instead of an open connection forever.
-    const text = await result.response.text();
-    expect(text).toStartWith('{"id":"partial"');
+    // The body must end rather than hang. A completion is read in full before
+    // anything is sent, so the client gets a timeout status rather than a
+    // truncated 200 it would have to recognise as invalid JSON.
+    const error = await router.route(input, new AbortController().signal).catch((caught) => caught);
+    expect(error).toBeInstanceOf(GatewayError);
+    expect((error as GatewayError).status).toBe(504);
+    expect((error as GatewayError).type).toBe("provider_timeout_error");
   });
 
   test("leaves a healthy streaming response untouched", async () => {

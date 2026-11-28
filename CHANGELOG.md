@@ -7,6 +7,14 @@ Notable changes per release. Versions follow semantic versioning with the 0.x ca
 ### Added
 
 - A named key can belong to a trusted front, a proxy that authenticates its own users and forwards their calls with one key. Marked `names_callers: true` in `server.api_keys` (as `{ key, names_callers }` in place of the plain secret), it may name who each request is for in an `x-tinyrouter-caller` header. That caller is logged as `caller`, beside the key's name as `client`. A caller name is checked (1–128 letters, digits, `_`, `.` or `-`, and never a configured key's name) and refused with `400 invalid_caller` otherwise. Any other key sending the header is refused with `400 caller_not_allowed` rather than silently counted as itself.
+- Prices and cost. A provider's `prices` map gives its models a price in dollars per million tokens for `input`, optional `cached_input`, and `output`. Each answer's cost, in integer micro-dollars, comes only from the usage the provider reported. It is returned as `x-tinyrouter-cost` on a non-streaming answer, added to `tinyrouter_cost_microdollars_total{provider,model}`, and charged to its caller: the one a trusted front named, or the matching key's name. A target with no price has no cost rather than a cost of zero.
+- Usage observation reads cached prompt tokens from `prompt_tokens_details.cached_tokens`, or DeepSeek's `prompt_cache_hit_tokens`.
+
+### Changed
+
+- A non-streaming answer is read in full before it is sent, so its cost can go in a header. A body that stalls is now answered with `504 provider_timeout_error`, and one that breaks off with `502 provider_error`, where the client used to get a truncated `200`. Neither is retried or fallen back from, since the provider has already been paid for that answer.
+- The Anthropic adapter's `prompt_tokens` is now the whole prompt, `input_tokens` plus cache reads and cache writes, with cache reads in `prompt_tokens_details.cached_tokens`. It used to be `input_tokens` alone, which leaves out everything before the last cache breakpoint. Streams take the cumulative counts in `message_delta` when Anthropic sends them.
+- The Gemini adapter's `completion_tokens` now includes `thoughtsTokenCount`, which Gemini bills as output, and its `prompt_tokens_details.cached_tokens` carries `cachedContentTokenCount`.
 
 ## 0.10.0 — 2026-10-22
 

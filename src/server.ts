@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { identifier, keySecret, type TinyRouterConfig } from "./config.ts";
 import { clientClosedRequest, errorResponse, GatewayError, unknownErrorResponse } from "./errors.ts";
+import { Ledger } from "./ledger.ts";
 import type { Logger } from "./logger.ts";
 import { jsonLogger } from "./logger.ts";
 import { Metrics } from "./metrics.ts";
@@ -247,6 +248,7 @@ async function readBody(request: Request, maxBytes: number, idleMs: number): Pro
 
 export interface Gateway {
   fetch(request: Request): Promise<Response>;
+  ledger: Ledger;
   metrics: Metrics;
   router: Router;
 }
@@ -256,6 +258,7 @@ export function createGateway(
   options: { fetch?: Fetch; logger?: Logger } = {},
 ): Gateway {
   const metrics = new Metrics();
+  const ledger = new Ledger();
   const logger = options.logger ?? jsonLogger;
   const keys = keyTable(config.server);
   const router = new Router(config, createAdapters(config), metrics, options.fetch ?? fetch);
@@ -453,7 +456,12 @@ export function createGateway(
       }
       const input = parsed.data;
       metricModel = input.model;
-      const result = await router.route(input, request.signal);
+      // The caller a front named, or else the key's own name. A gateway with
+      // one key or none has nobody to charge, only metrics to count in.
+      const account = caller?.caller ?? caller?.client;
+      const result = await router.route(input, request.signal, (charge) => {
+        if (account !== undefined && charge.cost !== undefined) ledger.charge(account, charge.cost);
+      });
       metricProvider = result.target.providerId;
       metricModel = result.target.model;
       metricStatus = String(result.response.status);
@@ -462,6 +470,7 @@ export function createGateway(
       result.response.headers.set("x-tinyrouter-model", result.target.model);
       if (result.redactions > 0)
         result.response.headers.set("x-tinyrouter-redactions", String(result.redactions));
+      if (result.cost !== undefined) result.response.headers.set("x-tinyrouter-cost", String(result.cost));
       logger.log({
         level: "info",
         event: "request_completed",
@@ -474,6 +483,7 @@ export function createGateway(
         duration_ms: Math.round(performance.now() - startedAt),
         attempts: result.attempts,
         ...callerFields(caller),
+        ...(result.cost === undefined ? {} : { cost_microdollars: result.cost }),
         ...(result.redactions > 0 ? { redactions: result.redactions } : {}),
       });
       return result.response;
@@ -508,5 +518,5 @@ export function createGateway(
     }
   }
 
-  return { fetch: handle, metrics, router };
+  return { fetch: handle, ledger, metrics, router };
 }

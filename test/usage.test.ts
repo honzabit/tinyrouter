@@ -24,7 +24,7 @@ describe("usage observation", () => {
       new Response(original, { headers: { "content-type": "application/json" } }),
     );
     expect(body).toBe(original);
-    expect(usage).toEqual([{ prompt: 12, completion: 7 }]);
+    expect(usage).toEqual([{ prompt: 12, cached: 0, completion: 7 }]);
   });
 
   test("reads usage from the final chunk of a stream without altering it", async () => {
@@ -34,7 +34,7 @@ describe("usage observation", () => {
       "data: [DONE]\n\n";
     const { body, usage } = await collect(sseResponse(frames));
     expect(body).toBe(frames);
-    expect(usage).toEqual([{ prompt: 3, completion: 4 }]);
+    expect(usage).toEqual([{ prompt: 3, cached: 0, completion: 4 }]);
   });
 
   test("reports nothing for a stream that carries no usage", async () => {
@@ -50,7 +50,7 @@ describe("usage observation", () => {
       'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":9,"total_tokens":12}}\n\n' +
       "data: [DONE]\n\n";
     const { usage } = await collect(sseResponse(frames));
-    expect(usage).toEqual([{ prompt: 3, completion: 9 }]);
+    expect(usage).toEqual([{ prompt: 3, cached: 0, completion: 9 }]);
   });
 
   test("reads usage from the end of a stream larger than the completion window", async () => {
@@ -76,7 +76,7 @@ describe("usage observation", () => {
       new Response(source, { headers: { "content-type": "text/event-stream" } }),
     );
     expect(body.length).toBe(expected.length);
-    expect(usage).toEqual([{ prompt: 5, completion: 6 }]);
+    expect(usage).toEqual([{ prompt: 5, cached: 0, completion: 6 }]);
   });
 
   test("ignores malformed or partial bodies rather than throwing", async () => {
@@ -127,7 +127,7 @@ describe("usage observation", () => {
     await reader?.cancel();
     await Bun.sleep(20);
     // The provider already produced - and charged for - what was seen.
-    expect(usage).toEqual([{ prompt: 9, completion: 4 }]);
+    expect(usage).toEqual([{ prompt: 9, cached: 0, completion: 4 }]);
   });
 
   test("records usage when the provider's stream breaks mid-response", async () => {
@@ -149,14 +149,14 @@ describe("usage observation", () => {
     // The break still reaches the client - a truncated answer must not look
     // like a complete one - but the tokens behind it were generated and billed.
     await expect(observed.text()).rejects.toThrow();
-    expect(usage).toEqual([{ prompt: 7, completion: 8 }]);
+    expect(usage).toEqual([{ prompt: 7, cached: 0, completion: 8 }]);
   });
 
   test("finds usage after a single line larger than the retained tail", async () => {
     const huge = `data: {"choices":[{"delta":{"content":"${"y".repeat(200_000)}"}}]}\n\n`;
     const frames = `${huge}data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}\n\n`;
     const { usage } = await collect(sseResponse(frames));
-    expect(usage).toEqual([{ prompt: 2, completion: 3 }]);
+    expect(usage).toEqual([{ prompt: 2, cached: 0, completion: 3 }]);
   });
 
   test("preserves status and statusText", async () => {
@@ -211,5 +211,34 @@ describe("token metrics", () => {
       'tinyrouter_tokens_total{provider="__other__",model="__other__",kind="completion"}',
     );
     expect(output).not.toContain('kind="overflow"');
+  });
+
+  test("reads the cached part of the prompt where providers report it", async () => {
+    const openai = await collect(
+      Response.json({
+        usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 60 } },
+      }),
+    );
+    expect(openai.usage).toEqual([{ prompt: 100, cached: 60, completion: 5 }]);
+
+    // DeepSeek's OpenAI-compatible API names it differently.
+    const deepseek = await collect(
+      Response.json({ usage: { prompt_tokens: 100, completion_tokens: 5, prompt_cache_hit_tokens: 30 } }),
+    );
+    expect(deepseek.usage).toEqual([{ prompt: 100, cached: 30, completion: 5 }]);
+
+    // An unreadable count is no discount, and more than the prompt is held to it.
+    const junk = await collect(
+      Response.json({
+        usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: -1 } },
+      }),
+    );
+    expect(junk.usage).toEqual([{ prompt: 100, cached: 0, completion: 5 }]);
+    const tooMany = await collect(
+      Response.json({
+        usage: { prompt_tokens: 10, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 99 } },
+      }),
+    );
+    expect(tooMany.usage).toEqual([{ prompt: 10, cached: 10, completion: 5 }]);
   });
 });

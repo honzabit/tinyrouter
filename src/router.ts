@@ -1,5 +1,6 @@
 import { CircuitBreaker } from "./breaker.ts";
 import type { TinyRouterConfig } from "./config.ts";
+import { costMicros } from "./cost.ts";
 import { clientClosedRequest, GatewayError } from "./errors.ts";
 import { createFilterChain, filtersForProvider } from "./filters.ts";
 import type { Metrics } from "./metrics.ts";
@@ -7,10 +8,18 @@ import type { ProviderAdapter } from "./providers/provider.ts";
 import { assertSupportedRequirements } from "./providers/requirements.ts";
 import { withStallTimeout } from "./sse.ts";
 import type { AttemptRecord, ChatCompletionRequest, ResolvedTarget, RoutedResponse } from "./types.ts";
-import { observeUsage } from "./usage.ts";
+import { observeUsage, type TokenUsage } from "./usage.ts";
 
 export type Fetch = (request: Request) => Promise<Response>;
 export type Wait = (ms: number, signal: AbortSignal) => Promise<void>;
+
+// What one served answer came to, settled once its body has ended. cost is
+// undefined when the target has no price or the body reported no usage:
+// unknown, which is not the same as free.
+export interface Charge {
+  usage: TokenUsage | undefined;
+  cost: number | undefined;
+}
 
 export function parseRetryAfter(headers: Headers, now: number): number | undefined {
   const msHeader = headers.get("retry-after-ms");
@@ -196,7 +205,13 @@ export class Router {
     return [...aliases, ...targets].sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  async route(input: ChatCompletionRequest, callerSignal: AbortSignal): Promise<RoutedResponse> {
+  async route(
+    input: ChatCompletionRequest,
+    callerSignal: AbortSignal,
+    // Called exactly once for the answer that is served, when its body ends -
+    // before route returns for a completion, later for a stream.
+    onCharge?: (charge: Charge) => void,
+  ): Promise<RoutedResponse> {
     const targets = this.resolve(input.model);
     const attempts: AttemptRecord[] = [];
     const filteredByProvider = new Map<string, { input: ChatCompletionRequest; redactions: number }>();
@@ -314,6 +329,8 @@ export class Router {
               target.model,
             );
             clearTimeout(timer);
+            const price = this.config.providers[target.providerId]?.prices[target.model];
+            let charge: Charge | undefined;
             // The header timeout is done, but the body is still arriving:
             // hold the provider to the same budget for every gap in it, and
             // count the tokens it reports on the way past.
@@ -332,7 +349,21 @@ export class Router {
                   usage.completion,
                 );
               },
-              (end) => {
+              (ended, usage) => {
+                // A client that leaves while a completion is being read aborts
+                // the upstream body, which surfaces as a failed read. That is
+                // the client's doing, not the provider's.
+                const end = ended === "failed" && callerSignal.aborted && !stalled ? "cancelled" : ended;
+                // Whatever became of the body, the provider generated - and
+                // charged for - what it reported, so it is charged on.
+                charge = {
+                  usage,
+                  cost: usage === undefined || price === undefined ? undefined : costMicros(usage, price),
+                };
+                if (charge.cost !== undefined) {
+                  this.metrics.cost({ provider: target.providerId, model: target.model }, charge.cost);
+                }
+                onCharge?.(charge);
                 // The status line went out long ago, so this is the only place
                 // a stalled or broken body is visible to an operator.
                 this.metrics.responseBody({
@@ -364,20 +395,67 @@ export class Router {
                 if (!blamed.has(target.providerId)) this.breaker.recordSuccess(target.providerId);
               },
             );
-            attempts.push({
-              target: target.label,
-              attempt: attemptNumber,
-              status: upstreamResponse.status,
-              durationMs,
-              outcome: "success",
-              ...redacted,
-            });
-            this.metrics.attempt({
-              provider: target.providerId,
-              model: target.model,
-              status: String(upstreamResponse.status),
-            });
-            return { response: served, target, attempts, redactions: filtered.redactions };
+            const succeeded = () => {
+              attempts.push({
+                target: target.label,
+                attempt: attemptNumber,
+                status: upstreamResponse.status,
+                durationMs,
+                outcome: "success",
+                ...redacted,
+              });
+              this.metrics.attempt({
+                provider: target.providerId,
+                model: target.model,
+                status: String(upstreamResponse.status),
+              });
+            };
+            if (filtered.input.stream === true) {
+              succeeded();
+              return { response: served, target, attempts, redactions: filtered.redactions };
+            }
+            // A completion is read in full before anything is sent, so its
+            // cost is known in time for a header, and a body that stalls or
+            // breaks is answered with an error status instead of a truncated
+            // 200. It is not retried or fallen back from: the provider has
+            // already been paid for an answer, and asking again would pay
+            // twice.
+            let body: ArrayBuffer | undefined;
+            let readError: unknown;
+            try {
+              body = await served.arrayBuffer();
+            } catch (caught) {
+              readError = caught;
+            }
+            succeeded();
+            if (callerSignal.aborted && !stalled) {
+              throw failureWithAttempts(clientClosedRequest(readError), attempts);
+            }
+            if (body === undefined || stalled) {
+              throw failureWithAttempts(
+                new GatewayError({
+                  message: stalled
+                    ? `Provider '${target.providerId}' stopped sending its response for ${adapter.timeoutMs}ms.`
+                    : `Provider '${target.providerId}' broke off its response.`,
+                  status: stalled ? 504 : 502,
+                  type: stalled ? "provider_timeout_error" : "provider_error",
+                  ...(readError === undefined ? {} : { cause: readError }),
+                }),
+                attempts,
+              );
+            }
+            const cost = (charge as Charge | undefined)?.cost;
+            return {
+              response: new Response(body, {
+                status: served.status,
+                statusText: served.statusText,
+                headers: served.headers,
+              }),
+              target,
+              attempts,
+              redactions: filtered.redactions,
+              ...(cost === undefined ? {} : { cost }),
+            };
           }
 
           // The error body is still arriving, so the timer has to keep running

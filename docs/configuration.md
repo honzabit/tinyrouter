@@ -83,11 +83,11 @@ This is authentication, not accounts. There are no per-caller budgets, quotas, o
 
 Environment placeholders use `${NAME}`. `${NAME:-fallback}` is also supported. Configuration loading fails if a required variable is absent.
 
-The native `openai`, `anthropic`, and `gemini` provider types require `api_key`. The `openai-compatible` type does not, so it can route to local servers. Every provider accepts optional static `headers`, `base_url`, and `timeout_ms` values. An `anthropic` provider also accepts `sampling_parameters: drop` and `forced_tool_choice: skip`, for models that reject sampling parameters or forced tool use. See [Anthropic provider options](routing.md#anthropic-provider-options).
+The native `openai`, `anthropic`, and `gemini` provider types require `api_key`. The `openai-compatible` type does not, so it can route to local servers. Every provider accepts optional static `headers`, `base_url`, and `timeout_ms` values, and [`prices`](#prices-and-cost) for its models. An `anthropic` provider also accepts `sampling_parameters: drop` and `forced_tool_choice: skip`, for models that reject sampling parameters or forced tool use. See [Anthropic provider options](routing.md#anthropic-provider-options).
 
 `idle_timeout_seconds` defaults to `0`, disabling Bun's connection-idle timer so a model may think or pause for more than ten seconds without losing an SSE stream. Set it to `1`–`255` only if you intentionally want a global idle limit.
 
-`timeout_ms` bounds provider progress rather than total duration: a provider has that long to return response headers, and then that long again for each gap between chunks of the body. A response may therefore take as long as the model needs, but a provider that accepts a request and goes silent is cut loose instead of holding the connection open forever. Any byte counts as progress, including the keepalive pings providers send while a model is thinking. When a stalled response is a stream, the client receives a terminating `provider_timeout_error` event; otherwise the body simply ends. TinyRouter still never switches providers once a response has begun — a stall ends the request rather than retrying it, because the client has already received part of the answer.
+`timeout_ms` bounds provider progress rather than total duration: a provider has that long to return response headers, and then that long again for each gap between chunks of the body. A response may therefore take as long as the model needs, but a provider that accepts a request and goes silent is cut loose instead of holding the connection open forever. Any byte counts as progress, including the keepalive pings providers send while a model is thinking. When a stalled response is a stream, the client receives a terminating `provider_timeout_error` event. A non-streaming answer is read in full before it is sent, so a stall there is answered with `504 provider_timeout_error`. TinyRouter still never switches providers once a response has begun — a stall ends the request rather than retrying it, because the client has already received part of the answer, or the provider has already been paid for it.
 
 A client that disconnects or cancels — the stop button in a chat UI, a closed tab — ends the request with `499 client_closed_request`, whether it happens while the request body is still arriving, while a provider is answering, or while TinyRouter is waiting to retry one. That is never counted against the provider: it is not retried, not recorded as a provider attempt, and never counts toward a circuit breaker, since the provider did nothing wrong.
 
@@ -96,6 +96,25 @@ A client that disconnects or cancels — the stop button in a chat UI, a closed 
 When `retries` is greater than zero, TinyRouter waits before retrying the same target: the provider's `Retry-After` (or `retry-after-ms`) when it sends one, otherwise an exponentially growing jittered delay starting at `backoff_initial_ms`. Either way a single wait never exceeds `backoff_max_ms`, so a provider announcing a long cooldown cannot hold a client request hostage, and a disconnecting client cancels the wait. Falling back to a different target is always immediate — its capacity is unrelated to the failure that triggered the fallback. Set `backoff_max_ms: 0` to restore immediate retries.
 
 Use `tinyrouter --check --config tinyrouter.yaml` to validate a file. `--print-config` shows the resolved configuration with API keys redacted.
+
+# Prices and cost
+
+A provider can carry prices for its models, in US dollars per million tokens as providers publish them:
+
+```yaml
+providers:
+  openai:
+    type: openai
+    api_key: ${OPENAI_API_KEY}
+    prices:
+      gpt-5-mini: { input: 0.25, cached_input: 0.025, output: 2 }
+```
+
+Each key is the model half of a target, so a price belongs to exactly one `provider/model` pair. `cached_input` is optional; without it, cached prompt tokens are charged at `input`, which is right for a provider that does not discount them. TinyRouter keeps no price list of its own — providers change prices, and a stale built-in one would be wrong without saying so.
+
+An answer's cost is worked out from the usage the provider reported and nothing else: no estimate from the prompt, and no guess for a body that ended without usage. A price per million tokens is exactly micro-dollars per token, so cost is `uncached prompt × input + cached prompt × cached_input + completion × output`, rounded once to whole micro-dollars. Cached tokens are those in OpenAI's `prompt_tokens_details.cached_tokens` (or DeepSeek's `prompt_cache_hit_tokens`); the Anthropic and Gemini adapters report theirs the same way. For Anthropic that means `prompt_tokens` counts the whole prompt, cache reads and writes included, with cache reads as the cached part; cache writes are charged at `input`, which is below what Anthropic charges for them. Gemini's thinking tokens are counted as completion tokens, as Gemini bills them.
+
+A non-streaming answer's cost is returned as `x-tinyrouter-cost`. Every cost is added to `tinyrouter_cost_microdollars_total{provider,model}` and to the caller's spend — the caller a trusted front named, or the matching key's name. A gateway with a single `api_key`, or none, has nobody to charge, so only the metric counts. A target with no price has no cost: no header, nothing charged, rather than a cost of zero.
 
 # Circuit breaking
 

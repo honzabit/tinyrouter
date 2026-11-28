@@ -68,4 +68,7 @@ export interface RoutedResponse {
   target: ResolvedTarget;
   attempts: AttemptRecord[];
   redactions: number;
+  // In integer micro-dollars, when it is known before the headers are sent:
+  // a priced completion that reported usage. Never for a stream.
+  cost?: number;
 }

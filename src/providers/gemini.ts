@@ -26,6 +26,8 @@ interface GeminiContent extends JsonObject {
 const usageMetadataSchema = z.looseObject({
   promptTokenCount: z.number().nullish(),
   candidatesTokenCount: z.number().nullish(),
+  thoughtsTokenCount: z.number().nullish(),
+  cachedContentTokenCount: z.number().nullish(),
   totalTokenCount: z.number().nullish(),
 });
 
@@ -268,11 +270,19 @@ function geminiFinishReason(reason: string | null | undefined, hasTools: boolean
   }
 }
 
+// Gemini counts thinking apart from the answer, and bills it as output;
+// OpenAI's completion_tokens includes reasoning, so the two are added. Its
+// promptTokenCount already includes the cached part, as OpenAI's does.
 function usageFromGemini(usage: GeminiUsage | null | undefined): JsonObject {
   const prompt = usage?.promptTokenCount ?? 0;
-  const completion = usage?.candidatesTokenCount ?? 0;
+  const completion = (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0);
   const total = usage?.totalTokenCount ?? prompt + completion;
-  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total };
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: total,
+    prompt_tokens_details: { cached_tokens: usage?.cachedContentTokenCount ?? 0 },
+  };
 }
 
 function normalizeGeminiJson(providerId: string, value: unknown, fallbackModel: string): JsonObject {
