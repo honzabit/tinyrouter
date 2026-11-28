@@ -19,7 +19,7 @@ It is intended to feel like **Caddy for LLM APIs**: one process, one configurati
 - Exposes health, readiness, and dependency-free Prometheus metrics
 - Runs from TypeScript with Bun or compiles into a standalone executable
 
-TinyRouter has no accounts, billing, credits, database, Redis, semantic router, or background control plane. The gateway serves no dashboard either — the optional status page in [`ui/`](ui/README.md) is a static file that reads the same public endpoints anyone else could, compiled into nothing and imported by nothing.
+TinyRouter has no accounts, database, Redis, semantic router, or background control plane. The gateway serves no dashboard either — the optional status page in [`ui/`](ui/README.md) is a static file that reads the same public endpoints anyone else could, compiled into nothing and imported by nothing.
 
 ## When to use TinyRouter
 
@@ -45,7 +45,7 @@ Use something else when:
 
 | You need | Better fit |
 | --- | --- |
-| Budgets, virtual keys, per-user spend tracking, an admin UI | [LiteLLM](https://github.com/BerriAI/litellm) |
+| Virtual keys, spend that survives a restart, an admin UI | [LiteLLM](https://github.com/BerriAI/litellm) |
 | Guardrails, semantic caching, prompt management | [Portkey](https://github.com/Portkey-AI/gateway) |
 | A hosted gateway with nothing to operate | [OpenRouter](https://openrouter.ai), [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/) |
 | A hundred providers out of the box | LiteLLM or a hosted gateway |
@@ -163,7 +163,9 @@ The status page in [`ui/`](ui/README.md) is a single static HTML file that reads
 
 ## Deliberate omissions
 
-The first release does not implement the Responses API, embeddings, image generation, audio, persistent usage accounting, pricing, budgets, rate limits, caching, a web UI, or multi-user administration.
+The first release does not implement the Responses API, embeddings, image generation, audio, persistent usage accounting, rate limits, caching, a web UI, or multi-user administration.
+
+Per-caller [prices, spend and budgets](docs/operations.md#admin-api) are kept in memory only, for a control plane of your own to read and set.
 
 These are product layers, not prerequisites for a reliable tiny gateway. Additions should preserve the ability to understand the complete routing path without running external infrastructure.
 

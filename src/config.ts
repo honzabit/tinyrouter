@@ -113,6 +113,15 @@ const rawConfigSchema = z.strictObject({
       // rotating a secret everybody shares. No per-caller routing - just who
       // may call, and who a trusted front says each request is for.
       api_keys: z.record(z.string().regex(identifier), namedKeySchema).optional(),
+      // Protects /admin/*, which reads callers' spend and sets their budgets.
+      // Absent means there is no admin API at all. A separate secret, so a
+      // key that may spend can never also raise its own budget.
+      admin_key: z.string().min(1).optional(),
+      // Refuse a caller that has no budget set, rather than letting it spend
+      // without limit. Budgets live in memory, so after a restart every
+      // caller has none until they are set again; this keeps that window
+      // closed instead of open.
+      require_budget: z.boolean().default(false),
       max_body_bytes: z
         .number()
         .int()
@@ -168,6 +177,19 @@ const rawConfigSchema = z.strictObject({
       (server) =>
         !server.protect_observability || server.api_key !== undefined || server.api_keys !== undefined,
       "protect_observability needs server.api_key or server.api_keys to be set",
+    )
+    .refine(
+      (server) =>
+        server.admin_key === undefined ||
+        (server.admin_key !== server.api_key &&
+          !Object.values(server.api_keys ?? {}).some((value) => keySecret(value) === server.admin_key)),
+      "server.admin_key must differ from every API key",
+    )
+    // Budgets can only be set through the admin API, so requiring one
+    // without it would refuse every named caller forever.
+    .refine(
+      (server) => !server.require_budget || server.admin_key !== undefined,
+      "require_budget needs server.admin_key to be set",
     )
     // Bun closes an idle connection on its own. If it gets there first the body
     // timeout can never fire, leaving a setting that reads as protection while
@@ -335,6 +357,7 @@ export function redactConfig(config: TinyRouterConfig): unknown {
     server: {
       ...config.server,
       ...(config.server.api_key === undefined ? {} : { api_key: "[redacted]" }),
+      ...(config.server.admin_key === undefined ? {} : { admin_key: "[redacted]" }),
       ...(config.server.api_keys === undefined
         ? {}
         : {

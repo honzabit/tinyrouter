@@ -218,6 +218,9 @@ export class Router {
     // Called exactly once for the answer that is served, when its body ends -
     // before route returns for a completion, later for a stream.
     onCharge?: (charge: Charge) => void,
+    // A caller with a budget can only be held to it by targets that have a
+    // price: anything else would be spend the budget never sees.
+    options: { requirePrice?: boolean } = {},
   ): Promise<RoutedResponse> {
     const targets = this.resolve(input.model);
     const attempts: AttemptRecord[] = [];
@@ -250,6 +253,29 @@ export class Router {
     for (const [targetIndex, target] of ordered.entries()) {
       const adapter = this.adapters.get(target.providerId);
       if (adapter === undefined) continue;
+
+      // Skipped like a target that cannot represent the request: before any
+      // network call, not retried, and saying nothing about the next target.
+      if (
+        options.requirePrice === true &&
+        this.config.providers[target.providerId]?.prices[target.model] === undefined
+      ) {
+        blockError = new GatewayError({
+          message: "This caller has a budget, and no target on this route has a price to hold it to.",
+          status: 400,
+          type: "invalid_request_error",
+          code: "unpriced_target",
+        });
+        attempts.push({
+          target: target.label,
+          attempt: 1,
+          durationMs: 0,
+          outcome: "unsupported",
+          errorType: blockError.type,
+          errorCode: "unpriced_target",
+        });
+        continue;
+      }
 
       // Filter before contacting the provider, and outside the attempt loop:
       // a block means this target may not receive this content, so the target

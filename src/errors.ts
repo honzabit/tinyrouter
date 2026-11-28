@@ -5,6 +5,7 @@ export type ErrorType =
   | "api_error"
   | "authentication_error"
   | "client_closed_request"
+  | "insufficient_quota"
   | "invalid_request_error"
   | "model_not_found"
   | "provider_authentication_error"

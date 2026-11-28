@@ -79,6 +79,16 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     });
   }
 
+  if (config.server.admin_key !== undefined && !LOOPBACK_HOSTS.has(config.server.host)) {
+    jsonLogger.log({
+      level: "warn",
+      event: "admin_exposed",
+      host: config.server.host,
+      message:
+        "server.admin_key is set and the host is not loopback; /admin, which sets budgets and reads every caller's spend, is reachable from the network.",
+    });
+  }
+
   const gateway = createGateway(config);
   const server = Bun.serve({
     hostname: config.server.host,
