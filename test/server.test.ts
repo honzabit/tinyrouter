@@ -839,7 +839,9 @@ routes:
     for (const key of ["alice-secret", "bob-secret", "ci-secret"]) {
       expect((await call(key)).status).toBe(200);
     }
-    expect(logs.map((record) => record.client)).toEqual(["alice", "bob", "ci"]);
+    expect(
+      logs.filter((record) => record.event === "request_completed").map((record) => record.client),
+    ).toEqual(["alice", "bob", "ci"]);
 
     expect((await call("not-a-key")).status).toBe(401);
     // A near miss of a real key is no closer to working than nonsense.
@@ -1028,12 +1030,13 @@ routes:
       const logs: Array<Record<string, unknown>> = [];
       const gateway = frontGateway(logs);
       expect((await call(gateway, "front-secret", "sandbox-7")).status).toBe(200);
-      expect(logs.at(-1)).toMatchObject({ event: "request_completed", client: "front", caller: "sandbox-7" });
+      const completed = () => logs.filter((record) => record.event === "request_completed");
+      expect(completed().at(-1)).toMatchObject({ client: "front", caller: "sandbox-7" });
 
       // Without the header the front is its own caller, as any key is.
       expect((await call(gateway, "front-secret")).status).toBe(200);
-      expect(logs.at(-1)?.client).toBe("front");
-      expect(logs.at(-1)?.caller).toBeUndefined();
+      expect(completed().at(-1)?.client).toBe("front");
+      expect(completed().at(-1)?.caller).toBeUndefined();
     });
 
     test("refuses the header from a key that may not name callers", async () => {

@@ -461,6 +461,18 @@ export function createGateway(
       const account = caller?.caller ?? caller?.client;
       const result = await router.route(input, request.signal, (charge) => {
         if (account !== undefined && charge.cost !== undefined) ledger.charge(account, charge.cost);
+        // Whoever bills from the ledger needs to know what it could not
+        // charge, and for whom; the metric alone cannot say who.
+        if (charge.usage === undefined) {
+          logger.log({
+            level: "warn",
+            event: "usage_missing",
+            request_id: id,
+            provider: charge.target.providerId,
+            model: charge.target.model,
+            ...callerFields(caller),
+          });
+        }
       });
       metricProvider = result.target.providerId;
       metricModel = result.target.model;

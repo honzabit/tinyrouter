@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Metrics } from "../src/metrics.ts";
-import { observeUsage, type TokenUsage } from "../src/usage.ts";
+import { observeUsage, requestUsage, type TokenUsage, withoutUsageFrames } from "../src/usage.ts";
 
 function sseResponse(body: string): Response {
   return new Response(body, { headers: { "content-type": "text/event-stream" } });
@@ -240,5 +240,67 @@ describe("token metrics", () => {
       }),
     );
     expect(tooMany.usage).toEqual([{ prompt: 10, cached: 10, completion: 5 }]);
+  });
+
+  test("asks for usage on every stream and only on streams", () => {
+    const messages = [{ role: "user" as const, content: "hi" }];
+    expect(requestUsage({ model: "m", messages, stream: true }).stream_options).toEqual({
+      include_usage: true,
+    });
+    expect(
+      requestUsage({ model: "m", messages, stream: true, stream_options: { include_usage: false, other: 1 } })
+        .stream_options,
+    ).toEqual({ include_usage: true, other: 1 });
+    const plain = { model: "m", messages };
+    expect(requestUsage(plain)).toBe(plain);
+  });
+});
+
+describe("taking usage back out of a stream", () => {
+  async function strip(chunks: string[]): Promise<string> {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+    return await withoutUsageFrames(
+      new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    ).text();
+  }
+
+  test("removes the usage-only frame and the null usage on every other chunk", async () => {
+    const asked =
+      'data: {"id":"c","choices":[{"index":0,"delta":{"content":"hi"}}],"usage":null}\n\n' +
+      'data: {"id":"c","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}\n\n' +
+      "data: [DONE]\n\n";
+    expect(await strip([asked])).toBe(
+      'data: {"id":"c","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n' + "data: [DONE]\n\n",
+    );
+  });
+
+  test("passes frames that never mention usage through byte for byte", async () => {
+    // Comments and keepalives included: a client may depend on them to stay
+    // connected while a model thinks.
+    const frames =
+      ': keepalive\n\nevent: x\r\ndata: {"choices":[{"delta":{"content":"a  b"}}]}\r\n\r\ndata: [DONE]\n\n';
+    expect(await strip([frames])).toBe(frames);
+  });
+
+  test("holds a frame split across chunks until it is whole", async () => {
+    const usage = 'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}\n\n';
+    const content = 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n';
+    const whole = `${content}${usage}data: [DONE]\n\n`;
+    // Every split point, separators included.
+    for (let cut = 1; cut < whole.length; cut += 1) {
+      expect(await strip([whole.slice(0, cut), whole.slice(cut)])).toBe(`${content}data: [DONE]\n\n`);
+    }
+  });
+
+  test("keeps usage a provider sends beside content, and frames it cannot parse", async () => {
+    const beside = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1}}\n\n';
+    const broken = 'data: {"usage": nope\n\n';
+    expect(await strip([beside, broken])).toBe(beside + broken);
   });
 });

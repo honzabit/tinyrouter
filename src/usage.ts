@@ -1,3 +1,5 @@
+import type { ChatCompletionRequest } from "./types.ts";
+
 export interface TokenUsage {
   prompt: number;
   // The part of `prompt` read from the provider's prompt cache, which most
@@ -164,6 +166,87 @@ export function observeUsage(
     },
   });
 
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+// Asks for usage on every stream, whether or not the client did, because a
+// stream reports usage only when asked and an answer with no usage cannot be
+// priced. What the client receives is put back the way it asked for it by
+// withoutUsageFrames.
+export function requestUsage(input: ChatCompletionRequest): ChatCompletionRequest {
+  if (input.stream !== true) return input;
+  return { ...input, stream_options: { ...(input.stream_options ?? {}), include_usage: true } };
+}
+
+export function clientAskedForUsage(input: ChatCompletionRequest): boolean {
+  return input.stream_options?.include_usage === true;
+}
+
+const encoder = new TextEncoder();
+const FRAME_END = /\r?\n\r?\n/g;
+
+// Undoes what asking for usage adds to a stream, for a client that did not
+// ask: the usage-only frame before [DONE] (empty choices, a usage object), and
+// the `"usage": null` OpenAI then puts on every other chunk. Only frames that
+// mention usage are parsed; everything else, comments and keepalives
+// included, passes through byte for byte. A frame that does not parse is left
+// as it came, since guessing at it would change more than was added.
+function stripUsage(frame: string): string {
+  if (!frame.includes('"usage"')) return frame;
+  const lines = frame.split(/\r?\n/);
+  const data = lines.filter((line) => line.startsWith("data:"));
+  if (data.length === 0) return frame;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data.map((line) => line.slice(5).replace(/^ /, "")).join("\n"));
+  } catch {
+    return frame;
+  }
+  if (parsed === null || typeof parsed !== "object" || !("usage" in parsed)) return frame;
+  const chunk = parsed as { usage: unknown; choices?: unknown };
+  if (chunk.usage !== null) {
+    // Usage beside content is something some providers send unasked, so it
+    // stays; only the frame that exists to carry usage goes.
+    return Array.isArray(chunk.choices) && chunk.choices.length === 0 ? "" : frame;
+  }
+  const { usage: _, ...rest } = chunk;
+  const other = lines.filter((line) => line !== "" && !line.startsWith("data:"));
+  return `${[...other, `data: ${JSON.stringify(rest)}`].join("\n")}\n\n`;
+}
+
+export function withoutUsageFrames(response: Response): Response {
+  if (response.body === null) return response;
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const body = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        // A frame is held until it is whole, since whether it goes depends
+        // on all of it. Searching from just before the new text - far enough
+        // back for a separator split across chunks - keeps a long frame
+        // arriving in many chunks from being rescanned each time.
+        FRAME_END.lastIndex = Math.max(0, buffer.length - 3);
+        buffer += decoder.decode(chunk, { stream: true });
+        let start = 0;
+        for (let match = FRAME_END.exec(buffer); match !== null; match = FRAME_END.exec(buffer)) {
+          const end = match.index + match[0].length;
+          const kept = stripUsage(buffer.slice(start, end));
+          if (kept !== "") controller.enqueue(encoder.encode(kept));
+          start = end;
+        }
+        buffer = buffer.slice(start);
+      },
+      flush(controller) {
+        buffer += decoder.decode();
+        const kept = buffer === "" ? "" : stripUsage(buffer);
+        if (kept !== "") controller.enqueue(encoder.encode(kept));
+      },
+    }),
+  );
   return new Response(body, {
     status: response.status,
     statusText: response.statusText,
