@@ -510,6 +510,29 @@ export function createGateway(
       return withCors(errorResponse(error, id), shared);
     }
 
+    // A caller's own view of what it has left, so a client can stop before
+    // it is refused rather than learn from a 402. Only ever its own: the
+    // name comes from the key or the front, never from the request path.
+    if (url.pathname === "/v1/budget" && request.method === "GET") {
+      const account = caller?.caller ?? caller?.client;
+      if (account === undefined) {
+        return errorResponse(
+          new GatewayError({
+            message: "This key names no caller, so it has no budget or spend.",
+            status: 404,
+            type: "invalid_request_error",
+            code: "no_caller",
+          }),
+          id,
+        );
+      }
+      const { name, ...spend } = ledger.describe(account);
+      return Response.json(
+        { caller: name, ...spend, since: ledger.since },
+        { headers: { "cache-control": "no-store", "x-request-id": id } },
+      );
+    }
+
     if (url.pathname === "/v1/models" && request.method === "GET") {
       return withCors(
         Response.json(
