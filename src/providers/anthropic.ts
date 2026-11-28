@@ -32,7 +32,34 @@ interface AnthropicMessage {
 const usageSchema = z.looseObject({
   input_tokens: z.number().nullish(),
   output_tokens: z.number().nullish(),
+  cache_read_input_tokens: z.number().nullish(),
+  cache_creation_input_tokens: z.number().nullish(),
 });
+
+type AnthropicUsage = z.infer<typeof usageSchema>;
+
+// Anthropic counts cache reads and cache writes apart from input_tokens; the
+// total prompt is the sum of all three. OpenAI's prompt_tokens is that total,
+// with the cached part repeated in prompt_tokens_details, so a client - and
+// the cost of the answer - sees the whole prompt rather than only what came
+// after the last cache breakpoint. Undefined when nothing was reported, so a
+// partial report is never read as a complete one.
+function promptFromAnthropic(
+  usage: AnthropicUsage | null | undefined,
+): { prompt: number; cached: number } | undefined {
+  if (usage?.input_tokens == null) return undefined;
+  const cached = usage.cache_read_input_tokens ?? 0;
+  return { prompt: usage.input_tokens + cached + (usage.cache_creation_input_tokens ?? 0), cached };
+}
+
+function openAIUsage(prompt: number, cached: number, completion: number): { [key: string]: JsonValue } {
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    prompt_tokens_details: { cached_tokens: cached },
+  };
+}
 
 const responseSchema = z.looseObject({
   id: z.string().nullish(),
@@ -334,7 +361,7 @@ function normalizeAnthropicJson(providerId: string, value: unknown, fallbackMode
       },
     ];
   });
-  const promptTokens = parsed.data.usage?.input_tokens ?? 0;
+  const prompt = promptFromAnthropic(parsed.data.usage) ?? { prompt: 0, cached: 0 };
   const completionTokens = parsed.data.usage?.output_tokens ?? 0;
 
   return {
@@ -353,11 +380,7 @@ function normalizeAnthropicJson(providerId: string, value: unknown, fallbackMode
         finish_reason: finishReason(parsed.data.stop_reason),
       },
     ],
-    usage: {
-      prompt_tokens: promptTokens,
-      completion_tokens: completionTokens,
-      total_tokens: promptTokens + completionTokens,
-    },
+    usage: openAIUsage(prompt.prompt, prompt.cached, completionTokens),
   };
 }
 
@@ -370,7 +393,14 @@ function anthropicStream(
   let model = fallbackModel;
   const created = Math.floor(Date.now() / 1000);
   let promptTokens = 0;
+  let cachedTokens = 0;
   let completionTokens = 0;
+  const notePrompt = (usage: AnthropicUsage | null | undefined) => {
+    const prompt = promptFromAnthropic(usage);
+    if (prompt === undefined) return;
+    promptTokens = prompt.prompt;
+    cachedTokens = prompt.cached;
+  };
   let done = false;
   let nextToolIndex = 0;
   const toolIndexes = new Map<number, number>();
@@ -396,11 +426,7 @@ function anthropicStream(
           created,
           model,
           choices: [],
-          usage: {
-            prompt_tokens: promptTokens,
-            completion_tokens: completionTokens,
-            total_tokens: promptTokens + completionTokens,
-          },
+          usage: openAIUsage(promptTokens, cachedTokens, completionTokens),
         }),
       );
     }
@@ -425,7 +451,7 @@ function anthropicStream(
       if (type === "message_start") {
         id = value.message?.id ?? id;
         model = value.message?.model ?? model;
-        promptTokens = value.message?.usage?.input_tokens ?? promptTokens;
+        notePrompt(value.message?.usage);
         return [chunk({ role: "assistant", content: "" })];
       }
       if (type === "content_block_start") {
@@ -459,6 +485,9 @@ function anthropicStream(
       }
       if (type === "message_delta") {
         completionTokens = value.usage?.output_tokens ?? completionTokens;
+        // message_delta's usage is cumulative and may restate the prompt,
+        // cache counts included; when it does, it is the later word.
+        notePrompt(value.usage);
         return [chunk({}, finishReason(value.delta?.stop_reason))];
       }
       if (type === "error") {

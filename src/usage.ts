@@ -1,5 +1,8 @@
 export interface TokenUsage {
   prompt: number;
+  // The part of `prompt` read from the provider's prompt cache, which most
+  // providers charge less for. Zero when the provider reports none.
+  cached: number;
   completion: number;
 }
 
@@ -16,13 +19,35 @@ function tokenCount(value: unknown): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : -1;
 }
 
+// OpenAI reports cached prompt tokens in prompt_tokens_details; DeepSeek's
+// OpenAI-compatible API reports them as prompt_cache_hit_tokens instead. Both
+// are a part of prompt_tokens. An absent or unreadable count is no cache hit,
+// which prices the prompt at the full input rate: the larger figure, never a
+// discount the provider did not report. More than the prompt is nonsense and
+// is held to the prompt, for the same reason.
+function cachedCount(record: { prompt_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown }): number {
+  const details = record.prompt_tokens_details;
+  const fromDetails =
+    details !== null && typeof details === "object"
+      ? tokenCount((details as { cached_tokens?: unknown }).cached_tokens)
+      : -1;
+  if (fromDetails >= 0) return fromDetails;
+  return Math.max(0, tokenCount(record.prompt_cache_hit_tokens));
+}
+
 function toUsage(value: unknown): TokenUsage | undefined {
   if (value === null || typeof value !== "object") return undefined;
-  const record = value as { prompt_tokens?: unknown; completion_tokens?: unknown };
+  const record = value as {
+    prompt_tokens?: unknown;
+    completion_tokens?: unknown;
+    prompt_tokens_details?: unknown;
+    prompt_cache_hit_tokens?: unknown;
+  };
   const prompt = tokenCount(record.prompt_tokens);
   const completion = tokenCount(record.completion_tokens);
   if (prompt < 0 || completion < 0) return undefined;
-  return prompt === 0 && completion === 0 ? undefined : { prompt, completion };
+  if (prompt === 0 && completion === 0) return undefined;
+  return { prompt, cached: Math.min(cachedCount(record), prompt), completion };
 }
 
 // Returns the index just past the object opening at `start`, or -1 when the
@@ -86,10 +111,12 @@ export type StreamEnd = "completed" | "cancelled" | "failed";
 export function observeUsage(
   response: Response,
   record: (usage: TokenUsage) => void,
-  onEnd?: (end: StreamEnd) => void,
+  // Also given the usage, or undefined when the body carried none, so one
+  // place can settle both how a body ended and what it cost.
+  onEnd?: (end: StreamEnd, usage: TokenUsage | undefined) => void,
 ): Response {
   if (response.body === null) {
-    onEnd?.("completed");
+    onEnd?.("completed", undefined);
     return response;
   }
   const reader = response.body.getReader();
@@ -102,7 +129,7 @@ export function observeUsage(
     ended = true;
     const usage = extractUsage(tail);
     if (usage !== undefined) record(usage);
-    onEnd?.(end);
+    onEnd?.(end, usage);
   };
 
   const body = new ReadableStream<Uint8Array>({

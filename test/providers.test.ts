@@ -12,7 +12,12 @@ interface CompletionBody {
       tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>;
     };
   }>;
-  usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+  usage: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    prompt_tokens_details?: { cached_tokens: number };
+  };
 }
 
 interface ErrorBody {
@@ -89,7 +94,12 @@ describe("Anthropic adapter", () => {
     expect(upstreamBody?.max_tokens).toBe(100);
     expect(body.choices[0]?.finish_reason).toBe("tool_calls");
     expect(body.choices[0]?.message.tool_calls?.[0]?.function.arguments).toBe('{"city":"Athens"}');
-    expect(body.usage).toEqual({ prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 });
+    expect(body.usage).toEqual({
+      prompt_tokens: 12,
+      completion_tokens: 7,
+      total_tokens: 19,
+      prompt_tokens_details: { cached_tokens: 0 },
+    });
   });
 
   test("translates Anthropic SSE into OpenAI chunks", async () => {
@@ -203,6 +213,77 @@ function anthropicMessageResponse(): Response {
     usage: { input_tokens: 1, output_tokens: 1 },
   });
 }
+
+describe("cached and thinking tokens", () => {
+  test("Anthropic reports the whole prompt, with cache reads as its cached part", async () => {
+    const gateway = gatewayFor(ANTHROPIC_PROVIDER, "anthropic/claude-test", async () =>
+      Response.json({
+        id: "msg_1",
+        type: "message",
+        model: "claude-test",
+        content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn",
+        usage: {
+          input_tokens: 50,
+          cache_read_input_tokens: 1000,
+          cache_creation_input_tokens: 200,
+          output_tokens: 9,
+        },
+      }),
+    );
+    const body = (await (await gateway.fetch(completionRequest({}))).json()) as CompletionBody;
+    expect(body.usage).toEqual({
+      prompt_tokens: 1250,
+      completion_tokens: 9,
+      total_tokens: 1259,
+      prompt_tokens_details: { cached_tokens: 1000 },
+    });
+  });
+
+  test("Anthropic streams take message_delta's cumulative usage as the later word", async () => {
+    const gateway = gatewayFor(
+      ANTHROPIC_PROVIDER,
+      "anthropic/claude-test",
+      async () =>
+        new Response(
+          [
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"claude-test","usage":{"input_tokens":5,"cache_read_input_tokens":40}}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":5,"cache_read_input_tokens":80,"output_tokens":3}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ].join(""),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    );
+    const stream = await (
+      await gateway.fetch(completionRequest({ stream: true, stream_options: { include_usage: true } }))
+    ).text();
+    expect(stream).toContain(
+      '"usage":{"prompt_tokens":85,"completion_tokens":3,"total_tokens":88,"prompt_tokens_details":{"cached_tokens":80}}',
+    );
+  });
+
+  test("Gemini counts thinking as completion and reports its cached prompt", async () => {
+    const gateway = gatewayFor(GEMINI_PROVIDER, "gemini/gemini-test", async () =>
+      Response.json({
+        candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+        usageMetadata: {
+          promptTokenCount: 100,
+          cachedContentTokenCount: 70,
+          candidatesTokenCount: 4,
+          thoughtsTokenCount: 20,
+          totalTokenCount: 124,
+        },
+      }),
+    );
+    const body = (await (await gateway.fetch(completionRequest({}))).json()) as CompletionBody;
+    expect(body.usage).toEqual({
+      prompt_tokens: 100,
+      completion_tokens: 24,
+      total_tokens: 124,
+      prompt_tokens_details: { cached_tokens: 70 },
+    });
+  });
+});
 
 describe("Anthropic translation details", () => {
   test("maps tool_choice 'none' instead of dropping it", async () => {

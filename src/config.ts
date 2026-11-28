@@ -36,10 +36,28 @@ export function keySecret(value: z.infer<typeof namedKeySchema>): string {
   return typeof value === "string" ? value : value.key;
 }
 
+// US dollars per million tokens, as providers publish them. Finite and not
+// negative, so a typo cannot turn every answer into a refund or into NaN.
+const dollarsPerMillion = z.number().nonnegative().max(1_000_000);
+
+// What one model costs. cached_input is optional because many providers do
+// not discount a cached prompt, and charging the full input price for it is
+// then simply correct.
+const priceSchema = z.strictObject({
+  input: dollarsPerMillion,
+  cached_input: dollarsPerMillion.optional(),
+  output: dollarsPerMillion,
+});
+
 const commonProviderFields = {
   base_url: z.url().optional(),
   timeout_ms: z.number().int().positive().max(600_000).default(60_000),
   headers: z.record(z.string(), z.string()).default({}),
+  // Keyed by the model half of a target, so a price belongs to exactly the
+  // provider/model pair that charges it. TinyRouter keeps no price list of its
+  // own: providers change prices, and a stale built-in one would be wrong
+  // silently.
+  prices: z.record(z.string().min(1), priceSchema).default({}),
 };
 
 const providerSchema = z.discriminatedUnion("type", [
@@ -195,6 +213,7 @@ const rawConfigSchema = z.strictObject({
 });
 
 export type ProviderConfig = z.infer<typeof providerSchema>;
+export type Price = z.infer<typeof priceSchema>;
 export type TinyRouterConfig = z.infer<typeof rawConfigSchema>;
 
 export class ConfigError extends Error {

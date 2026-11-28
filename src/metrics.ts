@@ -35,6 +35,7 @@ export class Metrics {
   #attempts = new Map<string, number>();
   #tokens = new Map<string, number>();
   #bodies = new Map<string, number>();
+  #cost = new Map<string, number>();
   #inFlight = 0;
   #overflow = 0;
 
@@ -73,6 +74,13 @@ export class Metrics {
   tokens(labels: TokenLabels, count: number): void {
     if (!Number.isInteger(count) || count <= 0) return;
     this.#add(this.#tokens, labels.provider, labels.model, labels.kind, count, labels.kind);
+  }
+
+  // By target only, never by caller: callers can be named by a front at
+  // will, and /metrics is open by default. Spend per caller is in the ledger.
+  cost(labels: { provider: string; model: string }, micros: number): void {
+    if (!Number.isInteger(micros) || micros <= 0) return;
+    this.#add(this.#cost, labels.provider, labels.model, "", micros, "");
   }
 
   responseBody(labels: BodyLabels): void {
@@ -122,6 +130,17 @@ export class Metrics {
       const [provider = "", model = "", kind = ""] = key.split("\u0000");
       lines.push(
         `tinyrouter_tokens_total{provider="${escapeLabel(provider)}",model="${escapeLabel(model)}",kind="${escapeLabel(kind)}"} ${value}`,
+      );
+    }
+
+    lines.push(
+      "# HELP tinyrouter_cost_microdollars_total Cost of answers in micro-dollars, from provider-reported usage and configured prices.",
+      "# TYPE tinyrouter_cost_microdollars_total counter",
+    );
+    for (const [key, value] of [...this.#cost].sort(([a], [b]) => a.localeCompare(b))) {
+      const [provider = "", model = ""] = key.split("\u0000");
+      lines.push(
+        `tinyrouter_cost_microdollars_total{provider="${escapeLabel(provider)}",model="${escapeLabel(model)}"} ${value}`,
       );
     }
 

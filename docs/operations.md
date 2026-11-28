@@ -16,6 +16,8 @@
 
 `/metrics` reports request and attempt counters, plus `tinyrouter_tokens_total{provider,model,kind}` for the tokens providers report, so spend can be attributed per model without a database. Tokens are counted as the response passes through, never by altering it.
 
+`tinyrouter_cost_microdollars_total{provider,model}` adds up the cost of answers from [priced](configuration.md#prices-and-cost) targets. It is by target only, never by caller, for the same reason the request counters are: callers' names and spend are not for anyone who can reach the port.
+
 `tinyrouter_response_bodies_total{provider,model,outcome}` records how each response body ended — `completed`, `stalled`, `failed`, or `cancelled`. The status line is sent before any of that is known, so a provider that answers `200` and then hangs looks healthy in the request and attempt counters; this is where that shows up, and it is the same signal the circuit breaker acts on.
 
 `ui/` holds a single-file status page that reads these endpoints and shows provider health, circuit state, token counts and route order. It is a static HTML file with no build step and no dependencies, compiled into nothing and imported by nothing — see [ui/README.md](../ui/README.md). It needs `server.allow_origin` set, and no API key for anything but the route list.

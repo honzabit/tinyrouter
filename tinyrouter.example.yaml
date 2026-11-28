@@ -67,6 +67,11 @@ providers:
     # again for each gap between body chunks. A slow model is fine; a silent
     # provider is cut loose instead of hanging the client.
     timeout_ms: 60000
+    # Dollars per million tokens, keyed by model. Optional; a target with no
+    # price has no cost. Check the provider's current prices before relying
+    # on these.
+    # prices:
+    #   gpt-5-mini: { input: 0.25, cached_input: 0.025, output: 2 }
 
   anthropic:
     type: anthropic

@@ -18,13 +18,14 @@ A target that cannot represent the request's content — an image in a form the 
 
 The same preflight rule applies to the protected output requirements below: an adapter that would discard a requirement is skipped **before any upstream request**, rather than silently weakening the request. Capability skips are not retried, do not count as upstream attempts, and neither trip nor clear a provider's circuit breaker. Actual upstream HTTP errors still follow the retry policy above; they are not reclassified as capability skips.
 
-TinyRouter never switches providers after a stream has begun. Mid-stream errors remain stream errors; replaying the request against another model could duplicate output or tool calls.
+TinyRouter never switches providers after a stream has begun. Mid-stream errors remain stream errors; replaying the request against another model could duplicate output or tool calls. A non-streaming answer is read in full before anything is sent to the client, so a body that stalls or breaks off is answered with `504 provider_timeout_error` or `502 provider_error` instead of a truncated `200`. It is not retried or fallen back from either: the provider has already generated, and charged for, that answer.
 
 The response includes:
 
 - `x-request-id`
 - `x-tinyrouter-provider`
 - `x-tinyrouter-model`
+- `x-tinyrouter-cost`, the answer's cost in integer micro-dollars, on a non-streaming answer from a [priced](configuration.md#prices-and-cost) target that reported usage. A stream's cost is known only once it ends, after the headers, so it is recorded but never sent.
 
 Structured logs record target attempts, status, latency, and routing outcome. They do not record request or response bodies.
 
