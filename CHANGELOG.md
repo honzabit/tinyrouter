@@ -2,7 +2,7 @@
 
 Notable changes per release. Versions follow semantic versioning with the 0.x caveat that **minor bumps carry the breaking changes**; patches are fixes. Dates are UTC.
 
-## Unreleased
+## 0.12.0 — 2026-11-28
 
 ### Added
 
